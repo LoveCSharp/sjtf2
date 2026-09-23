@@ -10,6 +10,7 @@ use crate::config::load_user_agent;
 use crate::script::json;
 use rhai::{Dynamic, EvalAltResult, Map, Position};
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// rhai 字符串类型（脚本内所有字符串、map 键均为它；注意它**不是** `String`）。
 type Str = rhai::ImmutableString;
@@ -66,6 +67,34 @@ pub fn register(engine: &mut rhai::Engine, label: &str, config_path: &Path) {
                 .map_err(anyhow_to_runtime_error)
         },
     );
+
+    // ---------- http ----------
+    {
+        let label = label.clone();
+        let ua = ua.clone();
+        engine.register_fn(
+            "http_get",
+            move |url: Str| -> Result<Str, Box<EvalAltResult>> {
+                println!("{label}: http get request: {url}");
+                http_get(&ua, &url)
+                    .map(Into::into)
+                    .map_err(anyhow_to_runtime_error)
+            },
+        );
+    }
+    {
+        let label = label.clone();
+        let ua = ua.clone();
+        engine.register_fn(
+            "http_get_with_headers",
+            move |url: Str, headers: Map| -> Result<Str, Box<EvalAltResult>> {
+                println!("{label}: http get request: {url}");
+                http_get_with_headers(&ua, &url, &headers)
+                    .map(Into::into)
+                    .map_err(anyhow_to_runtime_error)
+            },
+        );
+    }
 
     // ---------- FS（失败抛可捕获异常） ----------
     engine.register_fn(
@@ -160,9 +189,78 @@ fn directory_list(path: &str) -> anyhow::Result<Map> {
     Ok(result)
 }
 
+/// 同步 HTTP GET（UA 来自注册时读取的 config.toml；非 2xx 抛错）。
+fn http_get(ua: &str, url: &str) -> anyhow::Result<String> {
+    let resp = client()
+        .get(url)
+        .header(reqwest::header::USER_AGENT, ua)
+        .send()?;
+    let resp = ensure_success(resp, url)?;
+    Ok(resp.text()?)
+}
+
+/// 带额外请求头的 GET：headers map 的键值对追加/覆盖默认头（对齐 .NET 行为）。
+/// 非字符串值、空值、非法 header 名/值：静默跳过（对齐 .NET 的 best-effort 覆盖）。
+fn http_get_with_headers(ua: &str, url: &str, headers: &Map) -> anyhow::Result<String> {
+    let mut req = client().get(url).header(reqwest::header::USER_AGENT, ua);
+    for (k, v) in headers {
+        let Ok(value) = v.clone().into_string() else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let Ok(name) = reqwest::header::HeaderName::from_bytes(k.as_bytes()) else {
+            continue;
+        };
+        let Ok(value) = reqwest::header::HeaderValue::from_str(&value) else {
+            continue;
+        };
+        req = req.header(name, value);
+    }
+    let resp = req.send()?;
+    let resp = ensure_success(resp, url)?;
+    Ok(resp.text()?)
+}
+
+/// 检查响应状态：成功则原样返回，失败则读至多 80 字符正文一并报错（可读且不刷屏）。
+fn ensure_success(
+    resp: reqwest::blocking::Response,
+    url: &str,
+) -> anyhow::Result<reqwest::blocking::Response> {
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().unwrap_or_default();
+        let mut snippet: String = body.chars().take(80).collect();
+        if body.chars().count() > 80 {
+            snippet.push('…');
+        }
+        anyhow::bail!("http_get({url}) failed: http error {status}; body starts with: {snippet}");
+    }
+    Ok(resp)
+}
+
+/// 进程级共享的阻塞 client（OnceLock，连接池跨脚本调用复用）。
+/// UA 走**逐请求头注入**而非 client 级默认值：这样 `http_get_with_headers`
+/// 的 user-agent 覆盖才是明确的覆盖语义，且测试可用不同 config 验证 UA 读取。
+fn client() -> reqwest::blocking::Client {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                // 连接超时对齐 download.rs 的探测超时；不设总超时（大响应体可能慢）
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .build()
+                .expect("blocking http client")
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_USER_AGENT;
+    use crate::test_support::{FakeServer, Request, Response};
     use std::path::PathBuf;
 
     fn tmp(tag: &str) -> PathBuf {
@@ -297,6 +395,155 @@ fn probe() {{
         let bytes = std::fs::read(&f).unwrap();
         assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "must not emit BOM");
         assert_eq!(bytes, "你好 sjtf".as_bytes());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn http_get_sends_configured_ua_and_parses_json() {
+        let srv = FakeServer::spawn(|req: &Request| {
+            assert_eq!(
+                req.headers.get("user-agent").map(String::as_str),
+                Some("probe-ua/9.9"),
+                "UA must come from config.toml"
+            );
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.path, "/releases/latest");
+            Response {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: br#"{"tag_name":"v1.2.3","assets":[]}"#.to_vec(),
+            }
+        });
+        let dir = tmp("http_ua");
+        let cfg = write_config(&dir, Some("probe-ua/9.9"));
+        let url = srv.url("/releases/latest");
+        let script = format!(
+            r#"
+fn probe() {{
+    let out = #{{}};
+    let body = http_get("{url}");
+    let release = json_parse(body);
+    out["tag"] = release.tag_name == "v1.2.3";
+    out["assets_is_array"] = release.assets.len() == 0;
+    out
+}}
+"#
+        );
+        let out = run_probe("github", &cfg, &script);
+        assert_eq!(out["tag"].clone().try_cast::<bool>(), Some(true));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn http_get_falls_back_to_default_ua() {
+        let srv = FakeServer::spawn(|req: &Request| {
+            assert_eq!(
+                req.headers.get("user-agent").map(String::as_str),
+                Some(DEFAULT_USER_AGENT),
+                "missing UA must fall back to default"
+            );
+            Response {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }
+        });
+        let dir = tmp("http_default_ua");
+        let cfg = write_config(&dir, None);
+        let url = srv.url("/x");
+        let script = format!(
+            r#"
+fn probe() {{
+    let out = #{{}};
+    out["body"] = http_get("{url}") == "ok";
+    out
+}}
+"#
+        );
+        let out = run_probe("http", &cfg, &script);
+        assert_eq!(out["body"].clone().try_cast::<bool>(), Some(true));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn http_get_with_headers_overrides_defaults() {
+        let srv = FakeServer::spawn(|req: &Request| {
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("token ghp_probe")
+            );
+            assert_eq!(
+                req.headers.get("user-agent").map(String::as_str),
+                Some("override/1.0"),
+                "headers map must override the default UA"
+            );
+            Response {
+                status: 200,
+                headers: vec![],
+                body: b"authed".to_vec(),
+            }
+        });
+        let dir = tmp("http_hdrs");
+        let cfg = write_config(&dir, Some("probe-ua/9.9"));
+        let url = srv.url("/x");
+        let script = format!(
+            r#"
+fn probe() {{
+    let out = #{{}};
+    let body = http_get_with_headers("{url}", #{{
+        Authorization: "token ghp_probe",
+        "User-Agent": "override/1.0",
+        "X-Empty": ""
+    }});
+    out["body"] = body == "authed";
+    out
+}}
+"#
+        );
+        let out = run_probe("github", &cfg, &script);
+        assert_eq!(out["body"].clone().try_cast::<bool>(), Some(true));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn http_get_non_2xx_throws_and_is_catchable() {
+        // Review Focus #4：上游返回 502 HTML 页
+        let srv = FakeServer::spawn(|_req: &Request| Response {
+            status: 502,
+            headers: vec![("Content-Type".into(), "text/html".into())],
+            body: b"<html><body>502 Bad Gateway</body></html>".to_vec(),
+        });
+        let dir = tmp("http_502");
+        let cfg = write_config(&dir, Some("probe-ua/9.9"));
+        let url = srv.url("/api");
+        let script = format!(
+            r#"
+fn probe() {{
+    let out = #{{}};
+    let caught = "";
+    try {{
+        http_get("{url}");
+    }} catch (e) {{
+        caught = e;
+    }}
+    out["caught"] = caught != "";
+    out["mentions_status"] = caught.contains("502");
+    out["mentions_url"] = caught.contains("/api");
+    let parse_err = "";
+    try {{
+        json_parse("<html><body>502 Bad Gateway</body></html>");
+    }} catch (e) {{
+        parse_err = e;
+    }}
+    out["json_parse_html_error_readable"] = parse_err.contains("不是合法 JSON");
+    out
+}}
+"#
+        );
+        let out = run_probe("github", &cfg, &script);
+        for (k, v) in &out {
+            assert_eq!(v.clone().try_cast::<bool>(), Some(true), "check {k} failed");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
