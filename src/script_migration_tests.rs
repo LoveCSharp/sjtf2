@@ -256,3 +256,114 @@ fn github_fetch_propagates_http_failure() {
         invoke_github("gh_500", &srv, &github_pkg(SD_REGEX, false), &json!({})).unwrap_err();
     assert!(!err.to_string().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Task 7.3：update_code_visualstudio_com_fetch_latest.rhai
+// ---------------------------------------------------------------------------
+
+/// 录制的 VS Code 更新元数据 API 响应。
+const VSCODE_UPDATE_RESPONSE: &str =
+    include_str!("../tests/fixtures/update_code_visualstudio_com_latest.json");
+
+fn vscode_pkg(update_url: &str, has_type: bool) -> serde_json::Value {
+    let mut entry = json!({});
+    if !update_url.is_empty() {
+        entry["stable_latest_info_url"] = json!(update_url);
+    }
+    if has_type {
+        entry["type"] = json!("portable-compressed-archive");
+    }
+    json!({
+        "pkg_install_relative_dir": "editor/vscode",
+        "fetch_asset": { "arch": { "windows": { "x86_64": entry } } }
+    })
+}
+
+fn invoke_vscode(pkg: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    // 本源的 API URL 来自 pkg.stable_latest_info_url（测试里指向 FakeServer），
+    // 因此无需像 github 那样改写脚本。
+    script::invoke_fetch(
+        &fetch_script("update_code_visualstudio_com_fetch_latest.rhai"),
+        pkg,
+        &json!({}),
+        "windows",
+        "x86_64",
+        Path::new("E:\\pkgs"),
+        Path::new("E:\\pkgs\\editor\\vscode"),
+    )
+}
+
+#[test]
+fn vscode_fetch_parses_recorded_update_response() {
+    let srv = FakeServer::spawn(|_req: &Request| json_response(VSCODE_UPDATE_RESPONSE));
+    let result = invoke_vscode(&vscode_pkg(
+        &srv.url("/api/update/win32-x64-archive/stable/latest"),
+        true,
+    ))
+    .unwrap();
+
+    assert_eq!(result["version"], "1.85.1");
+    assert_eq!(
+        result["url"],
+        "https://update.code.visualstudio.com/1.85.1/win32-x64-archive/stable"
+    );
+    assert_eq!(
+        result["digest"],
+        "3b1e4a5a0d0c4a4e8a4c2f1d9c8b7a6e5f4d3c2b1a0987654321fedcba987654"
+    );
+    assert_eq!(result["digest_algorithm"], "sha256");
+    assert_eq!(result["type"], "portable-compressed-archive");
+    // 原 .NET 脚本为 vscode 硬编码的四个空字段
+    assert_eq!(result["install_program"], "");
+    assert_eq!(result["install_params"], "");
+    assert_eq!(result["uninstall_program"], "");
+    assert_eq!(result["uninstall_params"], "");
+}
+
+#[test]
+fn vscode_fetch_errors_when_stable_latest_info_url_missing() {
+    let srv = FakeServer::spawn(|_req: &Request| json_response(VSCODE_UPDATE_RESPONSE));
+    let err = invoke_vscode(&vscode_pkg("", true)).unwrap_err();
+    assert!(
+        err.to_string().contains("stable_latest_info_url"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn vscode_fetch_errors_when_type_missing() {
+    let srv = FakeServer::spawn(|_req: &Request| json_response(VSCODE_UPDATE_RESPONSE));
+    let err = invoke_vscode(&vscode_pkg(&srv.url("/x"), false)).unwrap_err();
+    assert!(
+        err.to_string().contains("type must be a non-empty string"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn vscode_fetch_errors_when_response_missing_product_version() {
+    let srv = FakeServer::spawn(|_req: &Request| json_response(r#"{"url": "u", "sha256hash": "aa"}"#));
+    let err = invoke_vscode(&vscode_pkg(&srv.url("/x"), true)).unwrap_err();
+    assert!(
+        err.to_string().contains("productVersion"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn vscode_fetch_errors_when_response_missing_url() {
+    let srv = FakeServer::spawn(|_req: &Request| json_response(r#"{"productVersion": "1.85.1"}"#));
+    let err = invoke_vscode(&vscode_pkg(&srv.url("/x"), true)).unwrap_err();
+    assert!(err.to_string().contains("missing url"), "got: {err}");
+}
+
+#[test]
+fn vscode_fetch_propagates_http_failure() {
+    let srv = FakeServer::spawn(|_req: &Request| Response {
+        status: 500,
+        headers: vec![],
+        body: b"boom".to_vec(),
+    });
+    let err = invoke_vscode(&vscode_pkg(&srv.url("/x"), true)).unwrap_err();
+    assert!(!err.to_string().is_empty());
+}
