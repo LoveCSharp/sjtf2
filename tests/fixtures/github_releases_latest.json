@@ -1,0 +1,25 @@
+{
+  "url": "https://api.github.com/repos/chmln/sd/releases/118470194",
+  "assets_url": "https://api.github.com/repos/chmln/sd/releases/118470194/assets",
+  "tag_name": "v1.32.2",
+  "name": "sd 1.32.2",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "sd-v1.32.2-i686-pc-windows-msvc.zip",
+      "browser_download_url": "https://github.com/chmln/sd/releases/download/v1.32.2/sd-v1.32.2-i686-pc-windows-msvc.zip",
+      "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "name": "sd-v1.32.2-x86_64-pc-windows-msvc.zip",
+      "browser_download_url": "https://github.com/chmln/sd/releases/download/v1.32.2/sd-v1.32.2-x86_64-pc-windows-msvc.zip",
+      "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "name": "sd-v1.32.2-x86_64-pc-windows-gnu.zip",
+      "browser_download_url": "https://github.com/chmln/sd/releases/download/v1.32.2/sd-v1.32.2-x86_64-pc-windows-gnu.zip",
+      "digest": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  ]
+}
