@@ -67,6 +67,10 @@ pub fn create_shims(
             }
         }
 
+        if let Some(ds_obj) = os_obj.get("desktop_shortcut").and_then(Value::as_object) {
+            create_desktop_shortcuts(ds_obj, install_root, install_full)?;
+        }
+
         Ok(())
     }
 
@@ -151,6 +155,294 @@ fn write_utf8_no_bom(path: &Path, text: &str) -> anyhow::Result<()> {
     std::fs::write(path, text.as_bytes())?;
     Ok(())
 }
+
+/// 一个 desktop_shortcut 条目解析后的字段（纯数据，跨平台可单测）。
+struct ShortcutSpec {
+    /// `.lnk` 文件名（键名 + `.lnk`）。
+    file_name: String,
+    /// 目标可执行文件完整路径。
+    target_full: PathBuf,
+    /// 起始目录（占位符已替换）。
+    working_dir: String,
+    /// 启动参数（占位符已替换）。
+    arguments: String,
+    /// IconLocation：`path` 或 `path,索引`。
+    icon_location: String,
+}
+
+/// 解析 desktop_shortcut 的一个条目；返回 `None` 表示该条目应跳过
+/// （值不是对象、缺 `target` 或 `target` 为空——对齐 .NET 的 continue 条件）。
+fn shortcut_spec(
+    name: &str,
+    value: &Value,
+    install_root: &Path,
+    install_full: &Path,
+) -> Option<ShortcutSpec> {
+    if name.is_empty() {
+        return None;
+    }
+    let obj = value.as_object()?;
+    let target_rel = obj.get("target").and_then(Value::as_str)?;
+    if target_rel.is_empty() {
+        return None;
+    }
+    let install_root_text = install_root.to_string_lossy();
+    let install_full_text = install_full.to_string_lossy();
+    // 字符串字段缺失或类型不对 → 空串（对齐 .NET 的 `?.GetValue<string>() ?? ""`）。
+    let field = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or("");
+    Some(ShortcutSpec {
+        file_name: format!("{name}.lnk"),
+        target_full: install_full.join(target_rel),
+        working_dir: replace_placeholders(
+            field("working_dir"),
+            &install_full_text,
+            &install_root_text,
+        ),
+        arguments: replace_placeholders(field("arguments"), &install_full_text, &install_root_text),
+        icon_location: resolve_icon_spec(field("icon"), install_full),
+    })
+}
+
+/// 解析 icon 字段（对应 .NET InstallHelpers.ResolveIconSpec）：
+/// 空串 → 空（不设置 IconLocation）；无逗号 → `{install_full}/{icon}`；
+/// 有逗号 → `{install_full}/{第一个逗号前的路径},{剩余部分}`（exe 内图标索引）。
+fn resolve_icon_spec(icon_raw: &str, install_full: &Path) -> String {
+    if icon_raw.is_empty() {
+        return String::new();
+    }
+    match icon_raw.split_once(',') {
+        None => install_full.join(icon_raw).to_string_lossy().into_owned(),
+        Some((exe_rel, index)) => {
+            format!("{},{}", install_full.join(exe_rel).to_string_lossy(), index)
+        }
+    }
+}
+
+/// Windows 入口：解析当前用户 Desktop 目录并逐条生成 `.lnk`。
+/// 桌面目录不可解析 → warning 后跳过整段（对齐 .NET 的 `GetFolderPath` 空串分支）。
+#[cfg(windows)]
+fn create_desktop_shortcuts(
+    ds_obj: &serde_json::Map<String, Value>,
+    install_root: &Path,
+    install_full: &Path,
+) -> anyhow::Result<()> {
+    let Some(dir) = desktop_dir() else {
+        eprintln!("warning: cannot resolve Desktop folder, skipping desktop_shortcut");
+        return Ok(());
+    };
+    create_desktop_shortcuts_in(ds_obj, install_root, install_full, Some(&dir))
+}
+
+/// 非 Windows：desktop_shortcut 被忽略并打印跳过提示。
+#[cfg(not(windows))]
+fn create_desktop_shortcuts(
+    _ds_obj: &serde_json::Map<String, Value>,
+    _install_root: &Path,
+    _install_full: &Path,
+) -> anyhow::Result<()> {
+    println!("desktop_shortcut is Windows-only, skipping");
+    Ok(())
+}
+
+/// 逐条生成 `.lnk`：单条目失败只 warning 并继续（specs/shims 的硬要求，.NET 用 try/catch）。
+/// `desktop_dir` 为 `None` 表示桌面目录不可解析（跳过整段，只 warning）。
+#[cfg(windows)]
+fn create_desktop_shortcuts_in(
+    ds_obj: &serde_json::Map<String, Value>,
+    install_root: &Path,
+    install_full: &Path,
+    desktop_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    let Some(desktop_dir) = desktop_dir else {
+        eprintln!("warning: cannot resolve Desktop folder, skipping desktop_shortcut");
+        return Ok(());
+    };
+    // 对齐 .NET 的 `Directory.CreateDirectory(desktopDir)`；失败不致命（create_lnk 会失败并 warning）
+    let _ = std::fs::create_dir_all(desktop_dir);
+    for (name, value) in ds_obj {
+        let Some(spec) = shortcut_spec(name, value, install_root, install_full) else {
+            continue;
+        };
+        let lnk_path = desktop_dir.join(&spec.file_name);
+        match create_lnk(&lnk_path, &spec) {
+            Ok(()) => println!(
+                "desktop shortcut '{}' -> {}",
+                name,
+                spec.target_full.display()
+            ),
+            Err(e) => eprintln!("warning: failed to create shortcut '{name}': {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// 逐条删除 `{desktop_dir}/{键}.lnk`：不存在静默跳过，失败只 warning。
+#[cfg(windows)]
+fn remove_desktop_shortcuts_in(ds_obj: &serde_json::Map<String, Value>, desktop_dir: &Path) {
+    for name in ds_obj.keys() {
+        if name.is_empty() {
+            continue;
+        }
+        let lnk_path = desktop_dir.join(format!("{name}.lnk"));
+        if std::fs::symlink_metadata(&lnk_path).is_err() {
+            continue;
+        }
+        remove_shortcut(&lnk_path);
+        println!("removed desktop shortcut '{name}'");
+    }
+}
+
+/// 删除 `.lnk`；失败只 warning（卸载流程不应因残留快捷方式而失败——对应 .NET Tools.RemoveShortcut）。
+#[cfg(windows)]
+fn remove_shortcut(lnk_path: &Path) {
+    if let Err(e) = std::fs::remove_file(lnk_path) {
+        eprintln!(
+            "warning: failed to remove shortcut '{}': {e}",
+            lnk_path.display()
+        );
+    }
+}
+
+/// 单引号转义给 PowerShell（`'` → `''`）。
+#[cfg(windows)]
+fn esc(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// 经 `powershell.exe` + WScript.Shell COM（进程外，零 COM 绑定）生成 `.lnk`。
+/// 逐行对应 .NET Tools.CreateShortcut：临时 `.ps1` → `-NoProfile -NonInteractive
+/// -ExecutionPolicy Bypass -File` → 退出码非 0 读 stderr 报错 → finally 删脚本。
+#[cfg(windows)]
+fn create_lnk(lnk_path: &Path, spec: &ShortcutSpec) -> anyhow::Result<()> {
+    let target = spec.target_full.to_string_lossy();
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$WshShell = New-Object -ComObject WScript.Shell
+$Shortcut = $WshShell.CreateShortcut('{}')
+$Shortcut.TargetPath = '{}'
+{}
+{}
+{}
+$Shortcut.Save()
+"#,
+        esc(&lnk_path.to_string_lossy()),
+        esc(&target),
+        if spec.working_dir.is_empty() {
+            String::new()
+        } else {
+            format!("$Shortcut.WorkingDirectory = '{}'", esc(&spec.working_dir))
+        },
+        if spec.arguments.is_empty() {
+            String::new()
+        } else {
+            format!("$Shortcut.Arguments = '{}'", esc(&spec.arguments))
+        },
+        if spec.icon_location.is_empty() {
+            String::new()
+        } else {
+            format!("$Shortcut.IconLocation = '{}'", esc(&spec.icon_location))
+        },
+    );
+
+    // .NET 用 `Path.GetTempFileName() + ".ps1"`；这里带 pid + 纳秒，保证并发/多次调用不撞名
+    let script_path = std::env::temp_dir().join(format!(
+        "sjtf_shortcut_{}_{}.ps1",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+
+    let result = (|| -> anyhow::Result<()> {
+        std::fs::write(&script_path, script.as_bytes())?;
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("powershell.exe")
+            .arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-File")
+            .arg(&script_path)
+            // 0x0800_0000 = CREATE_NO_WINDOW，对齐 .NET 的 CreateNoWindow = true
+            .creation_flags(0x0800_0000)
+            .output()?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "create shortcut failed (exit {}): {}",
+                output.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(())
+    })();
+
+    // finally：无论成败都删掉临时脚本
+    let _ = std::fs::remove_file(&script_path);
+    result
+}
+
+/// 当前用户 Desktop 目录。.NET 用 `Environment.GetFolderPath(SpecialFolder.Desktop)`，
+/// Rust std 没有等价 API，直接对 shell32 做最小 FFI（仍然零 COM 绑定、零新依赖）。
+#[cfg(windows)]
+fn desktop_dir() -> Option<PathBuf> {
+    #[link(name = "shell32")]
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dwflags: u32,
+            htoken: *mut std::ffi::c_void,
+            ppszpath: *mut *mut u16,
+        ) -> i32;
+        fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut out: *mut u16 = std::ptr::null_mut();
+    // SAFETY: 常量 GUID 与出参指针均有效；返回的宽串由 CoTaskMemFree 释放。
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, std::ptr::null_mut(), &mut out) };
+    if hr != 0 || out.is_null() {
+        if !out.is_null() {
+            unsafe { CoTaskMemFree(out.cast()) };
+        }
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *out.add(len) != 0 {
+            len += 1;
+        }
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(unsafe {
+        std::slice::from_raw_parts(out, len)
+    }));
+    unsafe { CoTaskMemFree(out.cast()) };
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+/// FOLDERID_Desktop = {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+#[cfg(windows)]
+const FOLDERID_DESKTOP: Guid = Guid {
+    data1: 0xb4bfcc3a,
+    data2: 0xdb2c,
+    data3: 0x424c,
+    data4: [0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41],
+};
 
 #[cfg(test)]
 mod tests {
@@ -409,6 +701,160 @@ mod tests {
         }}}});
         create_shims(&pkg, "windows", &install_root, &install_full).unwrap();
         assert_eq!(shim_names(&install_root), vec!["ok.cmd".to_string()]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---------- Task 5.3: desktop_shortcut ----------
+
+    #[test]
+    fn desktop_shortcut_spec_replaces_placeholders_and_parses_icon() {
+        let install_root = Path::new(r"C:\pkgs");
+        let install_full = Path::new(r"C:\pkgs\cli\windows-terminal");
+        let entry = json!({
+            "target": "WindowsTerminal.exe",
+            "working_dir": "{PKG_INSTALL_DIR}",
+            "arguments": "",
+            "icon": "WindowsTerminal.exe,0"
+        });
+        let spec = shortcut_spec("Windows Terminal", &entry, install_root, install_full).unwrap();
+        assert_eq!(spec.file_name, "Windows Terminal.lnk");
+        assert_eq!(spec.target_full, install_full.join("WindowsTerminal.exe"));
+        assert_eq!(spec.working_dir, r"C:\pkgs\cli\windows-terminal");
+        assert_eq!(spec.arguments, "");
+        assert_eq!(
+            spec.icon_location,
+            r"C:\pkgs\cli\windows-terminal\WindowsTerminal.exe,0"
+        );
+
+        // 无索引 icon + arguments 占位符
+        let entry = json!({
+            "target": "app.exe",
+            "working_dir": "{INSTALL_DIR}",
+            "arguments": "-d {PKG_INSTALL_DIR}",
+            "icon": "app.ico"
+        });
+        let spec = shortcut_spec("App", &entry, install_root, install_full).unwrap();
+        assert_eq!(spec.working_dir, r"C:\pkgs");
+        assert_eq!(spec.arguments, r"-d C:\pkgs\cli\windows-terminal");
+        assert_eq!(spec.icon_location, r"C:\pkgs\cli\windows-terminal\app.ico");
+
+        // icon 缺省 → 空串（不设置 IconLocation）
+        let entry = json!({"target": "app.exe"});
+        let spec = shortcut_spec("App", &entry, install_root, install_full).unwrap();
+        assert_eq!(spec.working_dir, "");
+        assert_eq!(spec.arguments, "");
+        assert_eq!(spec.icon_location, "");
+    }
+
+    #[test]
+    fn desktop_shortcut_spec_skips_bad_entries() {
+        let install_root = Path::new("/opt/pkgs");
+        let install_full = Path::new("/opt/pkgs/app");
+        assert!(shortcut_spec("x", &json!("not-an-object"), install_root, install_full).is_none());
+        assert!(shortcut_spec("x", &json!(12), install_root, install_full).is_none());
+        assert!(
+            shortcut_spec(
+                "x",
+                &json!({"working_dir": "{INSTALL_DIR}"}),
+                install_root,
+                install_full
+            )
+            .is_none()
+        );
+        assert!(shortcut_spec("x", &json!({"target": ""}), install_root, install_full).is_none());
+        assert!(
+            shortcut_spec("x", &json!({"target": 5}), install_root, install_full).is_none(),
+            "非字符串 target 也要跳过"
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn desktop_shortcut_is_noop_on_non_windows() {
+        let root = tmp_root("ds_off");
+        let (install_root, install_full) = make_installed(&root);
+        let pkg = json!({"shim": {"windows": {"desktop_shortcut": {
+            "My App": {"target": "fnm.exe", "working_dir": "{PKG_INSTALL_DIR}", "icon": "fnm.exe,0"}
+        }}}});
+        create_shims(&pkg, "windows", &install_root, &install_full).unwrap();
+        assert!(
+            shim_names(&install_root).is_empty(),
+            "desktop_shortcut must not create anything on non-Windows: {:?}",
+            shim_names(&install_root)
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_shortcuts_create_lnk_via_powershell() {
+        let root = tmp_root("ds_ok");
+        let (install_root, install_full) = make_installed(&root);
+        let desktop = root.join("Desktop");
+        let ds = json!({
+            "My App": {
+                "target": "fnm.exe",
+                "working_dir": "{PKG_INSTALL_DIR}",
+                "arguments": "--new-tab",
+                "icon": "fnm.exe,0"
+            },
+            "No Icon": {"target": "fnm.exe"},
+            "Bad Entry": "skipped"
+        });
+        create_desktop_shortcuts_in(
+            ds.as_object().unwrap(),
+            &install_root,
+            &install_full,
+            Some(&desktop),
+        )
+        .unwrap();
+
+        let lnk = desktop.join("My App.lnk");
+        assert!(lnk.is_file());
+        assert!(std::fs::metadata(&lnk).unwrap().len() > 0);
+        assert!(desktop.join("No Icon.lnk").is_file());
+        assert!(!desktop.join("Bad Entry").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_shortcuts_skip_with_warning_when_desktop_unresolvable() {
+        let root = tmp_root("ds_none");
+        let (install_root, install_full) = make_installed(&root);
+        let ds = json!({"My App": {"target": "fnm.exe"}});
+        create_desktop_shortcuts_in(ds.as_object().unwrap(), &install_root, &install_full, None)
+            .unwrap();
+        assert!(
+            !root.join("Desktop").exists(),
+            "unresolvable desktop must not create anything"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_shortcut_entry_failure_is_warning_only_and_continues() {
+        let root = tmp_root("ds_fail");
+        let (install_root, install_full) = make_installed(&root);
+        // 用一个"文件"占住桌面目录位置：create_dir_all 失败、CreateShortcut 也失败
+        let blocker = root.join("desktop_blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        let ds = json!({
+            "First": {"target": "fnm.exe"},
+            "Second": {"target": "fnm.exe"}
+        });
+        create_desktop_shortcuts_in(
+            ds.as_object().unwrap(),
+            &install_root,
+            &install_full,
+            Some(&blocker),
+        )
+        .unwrap();
+        assert!(
+            blocker.is_file(),
+            "failed shortcut must not create a directory"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }
