@@ -139,6 +139,55 @@ pub(crate) fn _fmt(b: u64) -> String {
     format_size(b)
 }
 
+/// 一个分块：文件内偏移 + 长度。
+pub struct Chunk {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// 按连接数均分 total 字节：前 remainder 块各多 1 字节，末块吸收全部剩余。
+/// connections <= 1 时整体作为单块。
+pub fn plan_chunks(total: u64, connections: i64) -> Vec<Chunk> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let conns = connections.max(1) as u64;
+    let base = total / conns;
+    let remainder = total % conns;
+    let mut chunks = Vec::with_capacity(conns as usize);
+    let mut offset = 0u64;
+    for i in 0..conns {
+        let mut len = base + if i < remainder { 1 } else { 0 };
+        if i == conns - 1 {
+            len = total - offset; // 末块吸收剩余（含 base==0 的所有情形）
+        }
+        chunks.push(Chunk { offset, len });
+        offset += len;
+    }
+    chunks
+}
+
+/// 计算实际并发连接数；返回 None 表示不满足分块前提、调用方应走单流。
+/// 规则（对齐 .NET HttpFileDownloader.DownloadChunkedAsync）：
+/// - 文件 < min_split*2 → 单流
+/// - 初始连接 = min(split, max_conn)
+/// - 文件 < min_split*连接数 时收缩为 文件大小/min_split（≥1）
+/// - 结果 clamp 1~16；<2 → 单流
+pub fn actual_connections(file_size: u64, max_conn: i64, split: i64, min_split_mb: i64) -> Option<i64> {
+    let max_conn = max_conn.clamp(1, 16);
+    let split = split.clamp(1, 16);
+    let min_chunk_bytes = (min_split_mb.clamp(1, 1024) as u64) * 1024 * 1024;
+    if file_size < min_chunk_bytes.saturating_mul(2) {
+        return None;
+    }
+    let mut conns = split.min(max_conn);
+    if file_size < min_chunk_bytes * conns as u64 {
+        conns = (file_size / min_chunk_bytes).max(1) as i64;
+    }
+    conns = conns.clamp(1, 16);
+    if conns < 2 { None } else { Some(conns) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +234,52 @@ mod tests {
         download_single_stream(&srv.url("/f"), &dest, None, &ua(), Some(1000)).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap().len(), 1000);
         let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn plan_chunks_distributes_remainder_front_loaded() {
+        let chunks = plan_chunks(13, 4);
+        let lens: Vec<u64> = chunks.iter().map(|c| c.len).collect();
+        assert_eq!(lens, vec![4, 3, 3, 3]);
+        let offs: Vec<u64> = chunks.iter().map(|c| c.offset).collect();
+        assert_eq!(offs, vec![0, 4, 7, 10]);
+    }
+
+    #[test]
+    fn plan_chunks_even_split() {
+        let chunks = plan_chunks(100, 4);
+        assert_eq!(chunks.iter().map(|c| c.len).sum::<u64>(), 100);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[3].offset, 75);
+        assert_eq!(chunks[3].len, 25);
+    }
+
+    #[test]
+    fn plan_chunks_zero_connections_means_single_chunk() {
+        let chunks = plan_chunks(10, 0);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!((chunks[0].offset, chunks[0].len), (0, 10));
+    }
+
+    #[test]
+    fn actual_connections_caps_by_split_and_max_conn() {
+        assert_eq!(actual_connections(100 * 1024 * 1024, 4, 8, 1), Some(4));
+        assert_eq!(actual_connections(100 * 1024 * 1024, 8, 3, 1), Some(3));
+    }
+
+    #[test]
+    fn actual_connections_none_when_file_too_small() {
+        // 小于 min_split*2 字节 → 不分块
+        assert_eq!(actual_connections(1024 * 1024 - 1, 8, 8, 1), None);
+        // 小于 min_split*连接数 → 收缩；1MB 文件 / 1MB min_split → 1 → 单流
+        assert_eq!(actual_connections(1024 * 1024, 8, 8, 1), None);
+    }
+
+    #[test]
+    fn actual_connections_shrinks_to_fit_min_split() {
+        // 10MB 文件、min_split 1MB、请求 8 连接 → 10MB/1MB=10 → cap 8
+        assert_eq!(actual_connections(10 * 1024 * 1024, 8, 8, 1), Some(8));
+        // 4MB 文件、min_split 1MB、请求 8 连接 → 4
+        assert_eq!(actual_connections(4 * 1024 * 1024, 8, 8, 1), Some(4));
     }
 }
