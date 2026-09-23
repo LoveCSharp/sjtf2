@@ -113,25 +113,8 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
         Command::List => install::cmd_list(&ctx),
         Command::Install { names } => install::run_install(&ctx, &names),
         Command::Uninstall { names } => install::run_uninstall(&ctx, &names),
-        Command::Upgrade { names, all } => {
-            if names.is_empty() && !all {
-                println!("Usage: sjtf upgrade <name>... [--all]");
-                println!("  <name>   Package name(s) to upgrade");
-                println!("  --all    Upgrade all installed packages");
-                return Ok(0);
-            }
-            let names = if all {
-                let installed = installed::load(&data_dir.join("installed.json"))?;
-                if installed.is_empty() {
-                    println!("no packages installed");
-                    return Ok(0);
-                }
-                installed.keys().cloned().collect::<Vec<_>>()
-            } else {
-                names
-            };
-            install::run_upgrade(&ctx, &names, all)
-        }
+        // usage/--all/逐包逻辑全部收敛在 run_upgrade（终审 Minor 10：main 不重复读 installed.json）
+        Command::Upgrade { names, all } => install::run_upgrade(&ctx, &names, all),
         Command::Favorites => install::favorites_sync(&ctx),
     }
 }

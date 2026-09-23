@@ -332,6 +332,16 @@ fn extract_7z(archive_path: &Path, dest_dir: &Path, label: Option<&str>) -> anyh
 /// - 分隔符 `\` 一律规范化为 `/`（Review Focus #1）
 /// - 拒绝绝对路径（`/x`、`\x`、盘符 `C:\x`、UNC `\\srv\share`）与 `..` 逃逸
 /// - 忽略空段与 `.`；空条目名返回 `None`
+/// Windows 保留设备名判断（大小写不敏感，可带扩展名）。
+fn is_windows_reserved(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = name.split('.').next().unwrap_or("");
+    RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+}
+
 fn sanitize_entry_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -348,6 +358,9 @@ fn sanitize_entry_path(raw: &str) -> Option<PathBuf> {
             continue;
         }
         if comp == ".." {
+            return None;
+        }
+        if is_windows_reserved(comp) {
             return None;
         }
         out.push(comp);
@@ -815,6 +828,20 @@ mod tests {
         file.write_all(&vec![0u8; pad]).unwrap();
         file.write_all(&[0u8; 1024]).unwrap();
         file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn rejects_windows_reserved_device_names() {
+        // 终审 Minor 11：CON/PRN/AUX/NUL/COM1-9/LPT1-9（可带扩展名）在 Windows 上
+        // 会解析到设备而非文件，必须拒绝（大小写不敏感）。
+        for raw in ["CON", "con.txt", "dir/NUL", "PRN.exe", "com1", "LPT9.out"] {
+            assert_eq!(sanitize_entry_path(raw), None, "{raw} must be rejected");
+        }
+        // 正常名字不受影响
+        assert_eq!(
+            sanitize_entry_path("console.txt"),
+            Some(PathBuf::from("console.txt"))
+        );
     }
 
     #[test]

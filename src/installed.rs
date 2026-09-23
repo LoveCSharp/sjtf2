@@ -33,10 +33,11 @@ enum InstalledEntryRaw {
     Null,
 }
 
+/// 版本字段只接受字符串；数字/布尔/null 一律降级为空串
+/// （对齐 .NET Installed.cs 与 spec Review Focus #3）。
 fn version_to_string(v: &Option<serde_json::Value>) -> String {
     match v {
         Some(serde_json::Value::String(s)) => s.clone(),
-        Some(serde_json::Value::Number(n)) => n.to_string(),
         _ => String::new(),
     }
 }
@@ -163,7 +164,7 @@ mod tests {
         let map = load(&p).unwrap();
         assert_eq!(map["a"].version, "");
         assert_eq!(map["a"].pkg_type, "");
-        assert_eq!(map["b"].version, "123");
+        assert_eq!(map["b"].version, ""); // 数字 version 降级为空串（对齐 .NET）
         assert_eq!(map["c"].version, ""); // bool 等非法值按空记录
         std::fs::remove_dir_all(&dir).ok();
     }

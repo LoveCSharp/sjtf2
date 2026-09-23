@@ -595,6 +595,7 @@ pub fn cmd_packages_update(ctx: &PipelineCtx) -> anyhow::Result<i32> {
         anyhow::bail!("remote_url is not set in config.toml [pkgs]");
     }
     let dest = ctx.data_dir.join("pkgs.json");
+    println!("pkgs: fetching {remote}");
     crate::packages::update_remote(&remote, &dest, ctx.config, ctx.download)?;
     println!("pkgs: updated {}", dest.display());
     Ok(0)
@@ -2173,5 +2174,4 @@ mod view_tests {
             "vscode*co"
         );
     }
-
 }

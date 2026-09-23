@@ -259,6 +259,8 @@ fn client() -> reqwest::blocking::Client {
             reqwest::blocking::Client::builder()
                 // 连接超时对齐 download.rs 的探测超时；不设总超时（大响应体可能慢）
                 .connect_timeout(std::time::Duration::from_secs(15))
+                // 总超时对齐 .NET HttpClient 默认 100s（仅脚本宿主路径；下载路径刻意不设）
+                .timeout(std::time::Duration::from_secs(100))
                 .build()
                 .expect("blocking http client")
         })

@@ -216,6 +216,8 @@ pub fn download_chunked(
     min_split_mb: i64,
 ) -> anyhow::Result<()> {
     let ua = current_ua();
+    // 对齐 .NET Downloader.DownloadFileAsync 的 URL 预告行
+    println!("{}: {}", label.unwrap_or("downloading"), url);
 
     let Some(p) = probe(url, &ua) else {
         return download_single_stream(url, dest, label, &ua, None);
@@ -318,13 +320,15 @@ fn run_and_merge(
                 }
             }
             let d = shared.downloaded.load(Ordering::Relaxed);
+            let completed = shared.completed.load(Ordering::Relaxed);
             let speed = window.sample(d);
+            // 失败时 completed < n：显示真实完成数而非硬编码 n/n
             renderer.write_line(&format_progress_line(
                 label,
                 d,
                 Some(total),
                 speed,
-                Some((n, n)),
+                Some((completed, n)),
             ));
             renderer.end_line();
         });
@@ -511,7 +515,9 @@ fn basename_or_none(name: &str) -> Option<String> {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    // 用 get() 而非切片下标：非字符边界时返回 None 而非 panic
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
         Some(&s[prefix.len()..])
     } else {
         None
