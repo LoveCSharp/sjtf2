@@ -96,6 +96,15 @@ pub fn register(engine: &mut rhai::Engine, label: &str, config_path: &Path) {
         );
     }
 
+    // ---------- regex ----------
+    // fancy-regex 支持 JS lookahead；语义决策见 regex_test 的 doc 注释。
+    engine.register_fn(
+        "regex_test",
+        move |pattern: Str, text: Str| -> Result<bool, Box<EvalAltResult>> {
+            regex_test(&pattern, &text).map_err(anyhow_to_runtime_error)
+        },
+    );
+
     // ---------- FS（失败抛可捕获异常） ----------
     engine.register_fn(
         "create_directory",
@@ -254,6 +263,25 @@ fn client() -> reqwest::blocking::Client {
                 .expect("blocking http client")
         })
         .clone()
+}
+
+/// fancy-regex 大小写不敏感 + 起点锚定匹配。
+///
+/// `(?i)`：对齐 rhai 规范的"大小写不敏感"要求（等价 JS "i" flag）。顺带修掉
+/// .NET 版区分大小写留下的坑——资产名 `Microsoft.WindowsTerminal_..._x64.zip`
+/// 里的 "Windows" 是大写，pkgs.json 的 `(?=.*windows)` 必须能命中。
+///
+/// `^(?:...)`：从字符串起点匹配。pkgs.json 现有 60 个资产模式全部自带 `^`（实测），
+/// 对真实数据零影响；同时满足 spec「负向断言」场景——未锚定的
+/// `(?!.*baseline).*\.zip$` 在 JS 的 `.test()`（任意位置 find）语义下会退到
+/// ".zip" 子串处匹配而返回 true（node v24 实测），与契约冲突。语义差异记入
+/// Task 9.3 SCRIPTS.md。
+///
+/// 编译失败抛错，错误信息含模式串（脚本作者可见）。
+fn regex_test(pattern: &str, text: &str) -> anyhow::Result<bool> {
+    let re = fancy_regex::Regex::new(&format!("(?i)^(?:{pattern})"))
+        .map_err(|e| anyhow::anyhow!("regex_test: invalid pattern '{pattern}': {e}"))?;
+    Ok(re.is_match(text)?)
 }
 
 #[cfg(test)]
@@ -545,5 +573,77 @@ fn probe() {{
             assert_eq!(v.clone().try_cast::<bool>(), Some(true), "check {k} failed");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn regex_test_covers_pkgs_json_pattern_classes() {
+        let dir = tmp("regex");
+        let cfg = write_config(&dir, None);
+        let mut engine = rhai::Engine::new();
+        register(&mut engine, "regex", &cfg);
+        let cases: &[(&str, &str, bool)] = &[
+            // spec 场景 1：正向 lookahead（真实 pkgs.json：pi/nushell/fd 等同款）
+            (
+                "^(?=.*windows)(?=.*x86_64).*\\.zip$",
+                "foo-windows-x86_64.zip",
+                true,
+            ),
+            (
+                "^(?=.*windows)(?=.*x86_64).*\\.zip$",
+                "foo-linux-x86_64.zip",
+                false,
+            ),
+            // spec 场景 2：负向 lookahead（真实 pkgs.json：opencode 组合模式）
+            ("(?!.*baseline).*\\.zip$", "app-baseline.zip", false),
+            ("(?!.*baseline).*\\.zip$", "app-stable.zip", true),
+            (
+                "^(?=.*windows)(?=.*x64)(?!.*baseline).*\\.zip$",
+                "opencode-windows-x64.zip",
+                true,
+            ),
+            (
+                "^(?=.*windows)(?=.*x64)(?!.*baseline).*\\.zip$",
+                "opencode-windows-x64-baseline.zip",
+                false,
+            ),
+            // 纯字面量 + 数字（真实 pkgs.json：codex / windows-terminal）
+            (
+                "^codex-x86_64-pc-windows-msvc\\.exe\\.tar\\.gz$",
+                "codex-x86_64-pc-windows-msvc.exe.tar.gz",
+                true,
+            ),
+            (
+                "^Microsoft\\.WindowsTerminal_\\d+(\\.\\d+)*_x64\\.zip$",
+                "Microsoft.WindowsTerminal_1.23.20241_x64.zip",
+                true,
+            ),
+            // 大小写不敏感（(?i) 语义；大写 Windows 必须被小写模式命中）
+            ("^fnm-windows.*\\.zip$", "FNM-WINDOWS.zip", true),
+        ];
+        for (pattern, text, expected) in cases {
+            // rhai 字符串字面量不认识 "\."，生成源码时要把 \ 双写成 \\
+            let pattern = pattern.replace('\\', "\\\\");
+            let result: bool = engine
+                .eval(&format!(r#"regex_test("{pattern}", "{text}")"#))
+                .unwrap_or_else(|e| panic!("regex_test({pattern}, {text}) failed to run: {e}"));
+            assert_eq!(result, *expected, "regex_test({pattern}, {text})");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn regex_test_invalid_pattern_throws() {
+        let dir = tmp("regex_bad");
+        let cfg = write_config(&dir, None);
+        let mut engine = rhai::Engine::new();
+        register(&mut engine, "regex", &cfg);
+        let err = engine
+            .eval::<bool>(r#"regex_test("^(?=.*windows", "x")"#)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("^(?=.*windows"),
+            "pattern must be echoed: {msg}"
+        );
     }
 }
