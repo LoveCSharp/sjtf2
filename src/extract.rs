@@ -328,10 +328,6 @@ fn extract_7z(archive_path: &Path, dest_dir: &Path, label: Option<&str>) -> anyh
 
 // ---------------------------------------------------------------- 条目路径安全
 
-/// 把压缩包内的条目名规范化为**相对**安全路径：
-/// - 分隔符 `\` 一律规范化为 `/`（Review Focus #1）
-/// - 拒绝绝对路径（`/x`、`\x`、盘符 `C:\x`、UNC `\\srv\share`）与 `..` 逃逸
-/// - 忽略空段与 `.`；空条目名返回 `None`
 /// Windows 保留设备名判断（大小写不敏感，可带扩展名）。
 fn is_windows_reserved(name: &str) -> bool {
     const RESERVED: &[&str] = &[
@@ -342,6 +338,10 @@ fn is_windows_reserved(name: &str) -> bool {
     RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
 }
 
+/// 把压缩包内的条目名规范化为**相对**安全路径：
+/// - 分隔符 `\` 一律规范化为 `/`（Review Focus #1）
+/// - 拒绝绝对路径（`/x`、`\x`、盘符 `C:\x`、UNC `\\srv\share`）与 `..` 逃逸
+/// - 忽略空段与 `.`；空条目名返回 `None`
 fn sanitize_entry_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
