@@ -499,20 +499,208 @@ pub fn cmd_list(_ctx: &PipelineCtx<'_>) -> anyhow::Result<i32> {
     anyhow::bail!("list not implemented yet (Task 8.7)")
 }
 
-pub fn run_install(_ctx: &PipelineCtx<'_>, _names: &[String]) -> anyhow::Result<i32> {
-    anyhow::bail!("install not implemented yet (Task 8.4)")
+/// 升级单个包（对齐 .NET Program.cs UpgradeOneAsync，634-692 行）。
+/// 未安装 / fetch 失败 → 打印提示并返回 Ok（不算包级错误）；版本相同 → 短路，
+/// 不下载、不动磁盘、不触发任何升级钩子（Global Constraints #8）。
+pub fn upgrade_one(name: &str, ctx: &PipelineCtx<'_>) -> Result<()> {
+    let installed_path = ctx.installed_path();
+    let mut installed = installed::load(&installed_path)?;
+    let Some(current_version) = installed.get(name).map(|info| info.version.clone()) else {
+        println!("{name}: not installed, cannot upgrade");
+        return Ok(());
+    };
+
+    let loaded = packages::load(ctx.data_dir, ctx.config, ctx.download)?;
+    let pkg = lookup_pkg(&loaded, name)?;
+    let source_name = read_required_string(pkg, "fetch_source", name)?;
+    let config = ctx.config_json();
+    let os = arch::current_os();
+    let cur_arch = arch::current_arch();
+
+    println!("{name}: fetching latest version info...");
+    let plan = match fetch_source::resolve(
+        &source_name,
+        ctx.scripts_root,
+        pkg,
+        &config,
+        os,
+        cur_arch,
+        ctx.install_root,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => {
+            println!("skip {name}: {}", util::root_cause_msg(&e));
+            return Ok(());
+        }
+    };
+
+    if current_version == plan.version {
+        println!("{}: {} is already the latest version", name, plan.version);
+        return Ok(());
+    }
+
+    println!(
+        "{name}: upgrading from {current_version} to {}",
+        plan.version
+    );
+
+    let install_rel = read_required_string(pkg, "pkg_install_relative_dir", name)?;
+    let install_full = ctx.install_root.join(&install_rel);
+    std::fs::create_dir_all(&install_full)
+        .with_context(|| format!("{name}: failed to create {}", install_full.display()))?;
+
+    let dl_path = download_and_verify(ctx, name, &plan, os, cur_arch)?;
+
+    run_hook(
+        ctx,
+        name,
+        pkg,
+        "before_upgrade",
+        "beforeUpgrade",
+        &install_full,
+        true,
+    )?;
+    placement::place_asset(name, pkg, &plan, &dl_path, ctx.install_root, &install_full)?;
+    placement::apply_file_permissions(pkg, &install_full);
+    shims::remove_desktop_shortcuts(pkg, os)?;
+    shims::create_shims(pkg, os, ctx.install_root, &install_full)?;
+    run_hook(
+        ctx,
+        name,
+        pkg,
+        "after_upgrade",
+        "afterUpgrade",
+        &install_full,
+        true,
+    )?;
+
+    installed.insert(name.to_string(), record_for(&plan));
+    installed::save(&installed_path, &installed)?;
+    println!("{name}: upgraded to {}", plan.version);
+    Ok(())
 }
 
-pub fn run_uninstall(_ctx: &PipelineCtx<'_>, _names: &[String]) -> anyhow::Result<i32> {
-    anyhow::bail!("uninstall not implemented yet (Task 8.5)")
+/// install 命令编排（对齐 .NET Program.cs 87-105）：逐包 try，单包失败打印错误
+/// 并继续其余包；任一失败最终退出码 1（Global Constraints #16）。
+pub fn run_install(ctx: &PipelineCtx<'_>, names: &[String]) -> Result<i32> {
+    let mut any_error = false;
+    for name in names {
+        if let Err(e) = install_one(name, ctx) {
+            eprintln!("install {name} failed: {}", util::root_cause_msg(&e));
+            any_error = true;
+        }
+    }
+    Ok(any_error as i32)
 }
 
-pub fn run_upgrade(_ctx: &PipelineCtx<'_>, _names: &[String], _all: bool) -> anyhow::Result<i32> {
-    anyhow::bail!("upgrade not implemented yet (Task 8.6)")
+/// uninstall 命令编排（对齐 .NET Program.cs 118-136）。
+pub fn run_uninstall(ctx: &PipelineCtx<'_>, names: &[String]) -> Result<i32> {
+    let mut any_error = false;
+    for name in names {
+        if let Err(e) = uninstall_one(name, ctx) {
+            eprintln!("uninstall {name} failed: {}", util::root_cause_msg(&e));
+            any_error = true;
+        }
+    }
+    Ok(any_error as i32)
 }
 
-pub fn favorites_sync(_ctx: &PipelineCtx<'_>) -> anyhow::Result<i32> {
-    anyhow::bail!("favorites not implemented yet (Task 8.4)")
+/// upgrade 命令编排（对齐 .NET Program.cs 154-193）：既无包名也无 --all 时打印
+/// 用法并退 0；--all 时取 installed.json 的全部键（空表打印 `no packages installed` 退 0）；
+/// 否则逐包 upgrade_one，任一出错退 1。
+pub fn run_upgrade(ctx: &PipelineCtx<'_>, names: &[String], all: bool) -> Result<i32> {
+    let mut names = names.to_vec();
+    if names.is_empty() && !all {
+        println!("Usage: sjtf upgrade <name>... [--all]");
+        println!("  <name>   Package name(s) to upgrade");
+        println!("  --all    Upgrade all installed packages");
+        return Ok(0);
+    }
+    if all {
+        let installed = installed::load(&ctx.installed_path())?;
+        names = installed.keys().cloned().collect();
+        if names.is_empty() {
+            println!("no packages installed");
+            return Ok(0);
+        }
+    }
+
+    let mut any_error = false;
+    for name in &names {
+        if let Err(e) = upgrade_one(name, ctx) {
+            eprintln!("upgrade {name} failed: {}", util::root_cause_msg(&e));
+            any_error = true;
+        }
+    }
+    Ok(any_error as i32)
+}
+
+/// 读取 data/favorites.json（JSON 字符串数组；null 元素跳过）。
+/// 对齐 .NET favorites 命令（Program.cs 200-232）的分支错误消息。
+fn load_favorites(ctx: &PipelineCtx<'_>) -> Result<Vec<String>> {
+    let path = ctx.data_dir.join("favorites.json");
+    let raw = std::fs::read_to_string(&path).map_err(|_| {
+        anyhow::anyhow!("favorites.json not found. Create it with a JSON array of package names.")
+    })?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("failed to parse favorites.json: {e}"))?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("favorites.json is empty or not a valid JSON array."))?;
+    if arr.is_empty() {
+        anyhow::bail!("favorites.json is empty or not a valid JSON array.");
+    }
+    let mut names = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item {
+            Value::String(s) => names.push(s.clone()),
+            Value::Null => continue, // 对齐 .NET：null 元素被过滤
+            other => {
+                anyhow::bail!("failed to parse favorites.json: element is not a string: {other}")
+            }
+        }
+    }
+    if names.is_empty() {
+        anyhow::bail!("favorites.json contains no package names.");
+    }
+    Ok(names)
+}
+
+/// favorites 命令（对齐 .NET Program.cs 200-271）：已安装的收藏项走升级、未安装的走
+/// 安装；随后卸载已安装但不在收藏列表中的包。
+/// 卸载名单用**大小写敏感**比较（`fav_names.contains(k)`，对齐 .NET 数组 ordinal Contains）。
+pub fn favorites_sync(ctx: &PipelineCtx<'_>) -> Result<i32> {
+    let fav_names = load_favorites(ctx)?;
+    let installed_path = ctx.installed_path();
+    // 快照语义：与 .NET 一致，安装/升级后不重读 installed.json
+    let installed = installed::load(&installed_path)?;
+    let mut any_error = false;
+
+    for name in &fav_names {
+        let result = if installed.contains_key(name) {
+            upgrade_one(name, ctx)
+        } else {
+            install_one(name, ctx)
+        };
+        if let Err(e) = result {
+            eprintln!("favorites {name} failed: {}", util::root_cause_msg(&e));
+            any_error = true;
+        }
+    }
+
+    let to_remove: Vec<String> = installed
+        .keys()
+        .filter(|k| !fav_names.iter().any(|f| f == k.as_str()))
+        .cloned()
+        .collect();
+    for name in &to_remove {
+        if let Err(e) = uninstall_one(name, ctx) {
+            eprintln!("uninstall {name} failed: {}", util::root_cause_msg(&e));
+            any_error = true;
+        }
+    }
+
+    Ok(any_error as i32)
 }
 
 #[cfg(test)]
@@ -1261,9 +1449,8 @@ mod tests {
                 pkg_type: "installer".to_string(),
                 uninstall_program: fwd(&program),
                 // 带引号：参数值含空格也不会被切断（split_command_line 尊重引号）
-                uninstall_params: format!(
-                    "\"/S\" \"/D={{PKG_INSTALL_DIR}}\" \"/R={{INSTALL_DIR}}\""
-                ),
+                uninstall_params: "\"/S\" \"/D={PKG_INSTALL_DIR}\" \"/R={INSTALL_DIR}\""
+                    .to_string(),
             },
         );
         e.set_installed(&map);
@@ -1440,5 +1627,335 @@ mod tests {
             "dir-gone"
         );
         std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    // ---------- Task 8.6: upgrade_one + favorites 全流程 ----------
+
+    /// 返回版本 v2.0.0 的 fetch 脚本（"版本变化"场景）。
+    fn fetch_script_v2(url: &str, pkg_type: &str) -> String {
+        format!(
+            r#"fn fetch() {{
+        #{{
+            version: "v2.0.0",
+            url: "{url}",
+            "type": "{pkg_type}"
+        }}
+    }}
+    "#
+        )
+    }
+
+    #[test]
+    fn upgrade_not_installed_is_ok() {
+        let e = env("up_not_installed");
+        e.write_pkgs(PKGS);
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script(&srv.url("/demo.exe"), "portable-executable"),
+        );
+        installed::save(&e.installed_path(), &BTreeMap::new()).unwrap();
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        upgrade_one("demo", &ctx).unwrap();
+        assert!(installed::load(&e.installed_path()).unwrap().is_empty());
+        assert_eq!(dl_call_count(&e), 0);
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn upgrade_same_version_short_circuits_without_hooks() {
+        let e = env("up_same");
+        e.write_pkgs(PKGS);
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script(&srv.url("/demo.exe"), "portable-executable"),
+        );
+        let marker = fwd(&e.root.join("upgrade-hook.state"));
+        e.write_hook(
+            "demo",
+            "before_upgrade",
+            "beforeUpgrade",
+            &format!("    write_file(\"{marker}\", \"ran\");"),
+        );
+        e.write_hook(
+            "demo",
+            "after_upgrade",
+            "afterUpgrade",
+            &format!("    write_file(\"{marker}\", \"ran\");"),
+        );
+        let mut map = BTreeMap::new();
+        map.insert(
+            "demo".to_string(),
+            installed_record("v1.0.0", "portable-executable"),
+        );
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        upgrade_one("demo", &ctx).unwrap();
+
+        // 版本相同：不下载、不动磁盘、不触发任何升级钩子（Global Constraints #8、specs/cli）
+        assert!(!e.root.join("upgrade-hook.state").exists());
+        assert_eq!(dl_call_count(&e), 0);
+        let after = installed::load(&e.installed_path()).unwrap();
+        assert_eq!(after["demo"].version, "v1.0.0");
+        assert!(!e.install_root.join("demos/demo").exists());
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn upgrade_new_version_runs_hooks_and_updates_record() {
+        let e = env("up_new");
+        e.write_pkgs(PKGS);
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script_v2(&srv.url("/demo.exe"), "portable-executable"),
+        );
+        let before_marker = fwd(&e.root.join("before.state"));
+        let after_marker = fwd(&e.root.join("after.state"));
+        e.write_hook(
+            "demo",
+            "before_upgrade",
+            "beforeUpgrade",
+            &format!(
+                "    if file_exists(install_dir + \"/demo.exe\") {{ write_file(\"{before_marker}\", \"old-present\"); }} else {{ write_file(\"{before_marker}\", \"old-missing\"); }}"
+            ),
+        );
+        e.write_hook(
+            "demo",
+            "after_upgrade",
+            "afterUpgrade",
+            &format!("    write_file(\"{after_marker}\", \"ran\");"),
+        );
+        let mut map = BTreeMap::new();
+        map.insert(
+            "demo".to_string(),
+            installed_record("v1.0.0", "portable-executable"),
+        );
+        e.set_installed(&map);
+        // 旧版本资产已在安装目录（before_upgrade 钩子应看得到）
+        let install_full = e.install_root.join("demos/demo");
+        std::fs::create_dir_all(&install_full).unwrap();
+        std::fs::write(install_full.join("demo.exe"), b"old").unwrap();
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        upgrade_one("demo", &ctx).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(e.root.join("before.state")).unwrap(),
+            "old-present"
+        );
+        assert_eq!(
+            std::fs::read_to_string(e.root.join("after.state")).unwrap(),
+            "ran"
+        );
+        // 新版本资产覆盖旧资产，installed.json 记录刷新
+        assert_eq!(
+            std::fs::read(install_full.join("demo.exe")).unwrap(),
+            ASSET_BODY.to_vec()
+        );
+        let after = installed::load(&e.installed_path()).unwrap();
+        assert_eq!(after["demo"].version, "v2.0.0");
+        assert_eq!(after["demo"].pkg_type, "portable-executable");
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn favorites_sync_upgrades_favorite_and_uninstalls_non_favorite() {
+        // favorites 全流程（Task 8.4 的合并用例）：已装收藏项走升级、
+        // 收藏列表外的已装包被卸载（临时环境 + fixture，无网络）。
+        let e = env("fav_full");
+        e.write_pkgs(
+            r#"{"fav":{"description":"fav","repo":"d/fav","pkg_install_relative_dir":"demos/fav","fetch_source":"test"},"extra":{"description":"extra","repo":"d/extra","pkg_install_relative_dir":"demos/extra","fetch_source":"test"}}"#,
+        );
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script_v2(&srv.url("/asset.zip"), "portable-executable"),
+        );
+        std::fs::write(e.data_dir.join("favorites.json"), r#"["fav"]"#).unwrap();
+
+        let mut map = BTreeMap::new();
+        map.insert(
+            "fav".to_string(),
+            installed_record("v1.0.0", "portable-executable"),
+        );
+        map.insert(
+            "extra".to_string(),
+            installed_record("v1.0.0", "portable-executable"),
+        );
+        e.set_installed(&map);
+        for name in ["fav", "extra"] {
+            let dir = e.install_root.join(format!("demos/{name}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.exe")), b"old").unwrap();
+        }
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        assert_eq!(favorites_sync(&ctx).unwrap(), 0);
+
+        let after = installed::load(&e.installed_path()).unwrap();
+        assert_eq!(after["fav"].version, "v2.0.0", "已安装收藏项走升级");
+        assert!(!after.contains_key("extra"), "收藏列表外的包被卸载");
+        assert!(e.install_root.join("demos/fav/fav.exe").exists());
+        assert!(!e.install_root.join("demos/extra").exists());
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn favorites_uninstall_filter_is_case_sensitive() {
+        // 对齐 .NET：`favNames.Contains(k)` 是 ordinal 比较 → "Extra" 不在 ["extra"] 中
+        let favs = ["extra".to_string()];
+        let installed_keys = ["extra".to_string(), "Extra".to_string()];
+        let to_remove: Vec<String> = installed_keys
+            .iter()
+            .filter(|k| !favs.iter().any(|f| f == k.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(to_remove, vec!["Extra".to_string()]);
+    }
+
+    // ---------- Task 8.4: 命令编排、退出码与 favorites ----------
+
+    #[test]
+    fn run_install_isolates_failure_and_returns_exit_code_one() {
+        let e = env("run_install_mixed");
+        e.write_pkgs(
+            r#"{"good": {"description":"ok","repo":"d/g","pkg_install_relative_dir":"demos/good","fetch_source":"test"}}"#,
+        );
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script(&srv.url("/good.exe"), "portable-executable"),
+        );
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        // missing 不在 pkgs.json（解析失败）；good 正常安装；退出码 1（Global Constraints #16）
+        let names = vec!["good".to_string(), "missing".to_string()];
+        assert_eq!(run_install(&ctx, &names).unwrap(), 1);
+        assert!(e.install_root.join("demos/good/good.exe").exists());
+        assert!(
+            installed::load(&e.installed_path())
+                .unwrap()
+                .contains_key("good")
+        );
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn run_install_all_success_returns_zero() {
+        let e = env("run_install_ok");
+        e.write_pkgs(
+            r#"{"good": {"description":"ok","repo":"d/g","pkg_install_relative_dir":"demos/good","fetch_source":"test"}}"#,
+        );
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script(&srv.url("/good.exe"), "portable-executable"),
+        );
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        assert_eq!(run_install(&ctx, &["good".to_string()]).unwrap(), 0);
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn run_uninstall_failure_returns_exit_code_one() {
+        let e = env("run_uninstall_fail");
+        e.write_pkgs(PKGS);
+        // ghost 已安装但 pkgs.json 无定义 → uninstall_one 失败；demo 未安装 → 跳过（成功）
+        let mut map = BTreeMap::new();
+        map.insert(
+            "ghost".to_string(),
+            InstalledInfo {
+                version: "v1.0.0".to_string(),
+                pkg_type: "portable-executable".to_string(),
+                ..Default::default()
+            },
+        );
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        let names = vec!["demo".to_string(), "ghost".to_string()];
+        assert_eq!(run_uninstall(&ctx, &names).unwrap(), 1);
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn run_upgrade_without_names_or_all_returns_zero() {
+        let e = env("up_usage");
+        e.write_pkgs(PKGS);
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        // 既无包名也无 --all：打印用法并以退出码 0 结束（specs/cli）
+        assert_eq!(run_upgrade(&ctx, &[], false).unwrap(), 0);
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn run_upgrade_all_with_no_installed_returns_zero() {
+        let e = env("up_empty");
+        e.write_pkgs(PKGS);
+        installed::save(&e.installed_path(), &BTreeMap::new()).unwrap();
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        assert_eq!(run_upgrade(&ctx, &[], true).unwrap(), 0);
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn favorites_sync_installs_uninstalled_favorite() {
+        let e = env("fav_install");
+        e.write_pkgs(PKGS);
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script(&srv.url("/fav.exe"), "portable-executable"),
+        );
+        std::fs::write(e.data_dir.join("favorites.json"), r#"["fav"]"#).unwrap();
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        // fav 未安装 → 走安装；已安装集合为空 → 无卸载
+        assert_eq!(favorites_sync(&ctx).unwrap(), 0);
+        assert!(
+            installed::load(&e.installed_path())
+                .unwrap()
+                .contains_key("fav")
+        );
+        assert!(e.install_root.join("demos/fav/fav.exe").exists());
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn favorites_sync_rejects_missing_or_invalid_file() {
+        // 缺失 / 非数组 / 空数组 / 全 null / 非字符串元素：全部报错且指名 favorites.json
+        for (tag, body) in [
+            ("fav_missing", None),
+            ("fav_not_array", Some(r#"{"a":1}"#.to_string())),
+            ("fav_empty", Some("[]".to_string())),
+            ("fav_nulls", Some("[null]".to_string())),
+            ("fav_number", Some("[42]".to_string())),
+        ] {
+            let e = env(tag);
+            e.write_pkgs(PKGS);
+            if let Some(body) = body {
+                std::fs::write(e.data_dir.join("favorites.json"), body).unwrap();
+            }
+            let cfg = e.cfg();
+            let ctx = stub_ctx(&e, &cfg);
+            let err = favorites_sync(&ctx).unwrap_err();
+            assert!(err.to_string().contains("favorites.json"), "err: {err}");
+            std::fs::remove_dir_all(&e.root).ok();
+        }
     }
 }
