@@ -6,15 +6,122 @@
 //! - 条目名分隔符统一规范化为 `/`（Review Focus #1）；逃逸拒绝见 Task 4.3
 //! - 7z 走 `ArchiveReader::for_each_entries` 逐条目流式读取（不用 `decompress_file`）
 
+use crate::paths::cache_dir;
 use crate::progress::{format_progress_line, ProgressRenderer, SpeedWindow};
 use anyhow::Context;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// tar 系列解压器：把压缩文件流包装成解压后的 tar 字节流。
 /// `None` 表示 `.tar`（未压缩）。
 type Decompressor = fn(std::fs::File) -> anyhow::Result<Box<dyn Read>>;
+
+/// 剥根的最大层数（对齐 .NET `for (int i = 0; i < 100; i++)`）。
+const MAX_ROOT_STRIP_DEPTH: usize = 100;
+
+/// 解压压缩包并自动剥离多余的单层根目录（对齐 .NET ArchiveExtractor.ExpandArchiveRealRoot）：
+/// 解压到 `cache/extract_{毫秒}_{序号}_{包名}` 临时目录 → 循环剥单层根（最多 100 层）→
+/// 把真实根内容递归复制到 dest_dir；无论成败都删除临时目录。
+pub fn expand_archive_real_root(
+    archive_path: &Path,
+    dest_dir: &Path,
+    label: Option<&str>,
+) -> anyhow::Result<()> {
+    let temp = new_temp_dir(archive_path)?;
+    std::fs::create_dir_all(&temp)
+        .with_context(|| format!("failed to create temp extract dir {}", temp.display()))?;
+    let result = (|| -> anyhow::Result<()> {
+        extract_archive(archive_path, &temp, label)?;
+        let root = real_root_under(&temp)?;
+        copy_dir(&root, dest_dir)
+    })();
+    let _ = std::fs::remove_dir_all(&temp);
+    result
+}
+
+/// 循环剥离多余的单层根目录（对齐 .NET）：目录下只有一个条目且它是目录时下降一层，
+/// 最多 MAX_ROOT_STRIP_DEPTH 层。
+fn real_root_under(dir: &Path) -> anyhow::Result<PathBuf> {
+    let mut root = dir.to_path_buf();
+    for _ in 0..MAX_ROOT_STRIP_DEPTH {
+        let mut entries = std::fs::read_dir(&root)
+            .with_context(|| format!("failed to list {}", root.display()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| format!("failed to list {}", root.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        if entries.len() != 1 || !entries[0].path().is_dir() {
+            break;
+        }
+        root = entries[0].path();
+    }
+    Ok(root)
+}
+
+/// 递归复制目录（对齐 .NET ArchiveExtractor.CopyDir；目标已存在的文件被覆盖）。
+fn copy_dir(src: &Path, dest: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dest)
+        .with_context(|| format!("failed to create {}", dest.display()))?;
+    for entry in
+        std::fs::read_dir(src).with_context(|| format!("failed to list {}", src.display()))?
+    {
+        let entry =
+            entry.with_context(|| format!("failed to read dir entry of {}", src.display()))?;
+        let target = dest.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("failed to stat {}", entry.path().display()))?;
+        if file_type.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("failed to copy to {}", target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn epoch_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// 进程内自增序号：同一毫秒内的多次解压也必须拿到不同的临时目录名
+/// （并行运行的测试与两次安装都可能落在同一毫秒，只用毫秒会互相踩）。
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 在 cache/ 下取一个不存在的临时解压目录：`extract_{毫秒}_{序号}_{包名}`。
+/// 包名只保留字母数字与 `-_.`（其余字符换成 `_`），便于测试按包名前缀断言清理。
+fn new_temp_dir(archive_path: &Path) -> anyhow::Result<PathBuf> {
+    let stem: String = archive_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cache = cache_dir();
+    loop {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = cache.join(format!("extract_{}_{}_{stem}", epoch_millis(), seq));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+}
 
 /// 把压缩包解压到目标目录（不剥根）；`label` 非空时绘制进度。
 /// 格式由扩展名决定（大小写不敏感）。
@@ -516,6 +623,158 @@ mod tests {
             err.to_string().contains("unsupported archive format"),
             "err: {err}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_strips_single_root_directory() {
+        let dir = tmp("expand_single");
+        let archive = dir.join("tool.zip");
+        make_zip(
+            &archive,
+            &[
+                ("tool-1.2.3/bin/tool.exe", b"bin"),
+                ("tool-1.2.3/a.txt", b"a"),
+            ],
+        )
+        .unwrap();
+        let dest = dir.join("install");
+        expand_archive_real_root(&archive, &dest, None).unwrap();
+        assert_eq!(std::fs::read(dest.join("bin/tool.exe")).unwrap(), b"bin");
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"a");
+        assert!(!dest.join("tool-1.2.3").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_strips_multi_level_root() {
+        let dir = tmp("expand_multi");
+        let archive = dir.join("nested.zip");
+        // 多层冗余单目录链 a/b/c/ → 全部剥掉（100 层边界由 real_root_under 单测覆盖）
+        make_zip(
+            &archive,
+            &[("a/b/c/tool.exe", b"bin"), ("a/b/c/a.txt", b"a")],
+        )
+        .unwrap();
+        let dest = dir.join("install");
+        expand_archive_real_root(&archive, &dest, None).unwrap();
+        assert_eq!(std::fs::read(dest.join("tool.exe")).unwrap(), b"bin");
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"a");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_keeps_root_when_multiple_top_level_entries() {
+        let dir = tmp("expand_multi_entry");
+        let archive = dir.join("multi.zip");
+        // 两个顶层条目 → 不存在"唯一单层根"→ 不剥离
+        make_zip(
+            &archive,
+            &[("bin/tool.exe", b"bin"), ("README.md", b"readme")],
+        )
+        .unwrap();
+        let dest = dir.join("install");
+        expand_archive_real_root(&archive, &dest, None).unwrap();
+        assert!(dest.join("bin/tool.exe").is_file());
+        assert!(dest.join("README.md").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_keeps_root_when_single_top_level_file() {
+        let dir = tmp("expand_single_file");
+        let archive = dir.join("toolsingle.zip");
+        make_zip(&archive, &[("tool.exe", b"MZ")]).unwrap();
+        let dest = dir.join("install");
+        expand_archive_real_root(&archive, &dest, None).unwrap();
+        assert!(dest.join("tool.exe").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_cleans_temp_dir_even_on_failure() {
+        let dir = tmp("expand_fail");
+        let archive = dir.join("broken.zip");
+        // 非 zip 内容：解压阶段立即失败（覆盖 finally 清理路径）
+        std::fs::write(&archive, b"this is definitely not a zip").unwrap();
+        let dest = dir.join("install");
+        assert!(
+            expand_archive_real_root(&archive, &dest, None).is_err(),
+            "corrupt archive must fail"
+        );
+        assert!(!dest.exists(), "nothing must be copied on failure");
+        let leftovers: Vec<_> = std::fs::read_dir(crate::paths::cache_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("extract_") && n.ends_with("_broken"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp dirs left: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_removes_temp_dir_on_success() {
+        let dir = tmp("expand_clean");
+        let archive = dir.join("cleanup_tool.zip");
+        make_zip(&archive, &[("tool/a.txt", b"a")]).unwrap();
+        // 只统计本测试包名（stem = "cleanup_tool"）的临时目录，避免并行测试互相干扰
+        let leftovers = || -> usize {
+            std::fs::read_dir(crate::paths::cache_dir())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.starts_with("extract_") && n.ends_with("_cleanup_tool")
+                })
+                .count()
+        };
+        let before = leftovers();
+        expand_archive_real_root(&archive, &dir.join("install"), None).unwrap();
+        let after = leftovers();
+        assert_eq!(before, after, "extract_ temp dirs leaked");
+        assert_eq!(std::fs::read(dir.join("install/a.txt")).unwrap(), b"a");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn real_root_under_strips_at_most_100_levels() {
+        // 边界：101 层单目录链 → 只剥 100 层（对齐 .NET `for (i = 0; i < 100; i++)`），
+        // 于是最内层 L100 被保留下来。
+        let dir = tmp("realroot");
+        let names: Vec<String> = (0..=100).map(|i| format!("L{i}")).collect();
+        let deep = names.iter().fold(dir.clone(), |acc, n| acc.join(n));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), b"leaf").unwrap();
+
+        let root = real_root_under(&dir).unwrap();
+
+        assert_eq!(
+            root,
+            dir.join(names[..100].join("/")),
+            "100 levels must be stripped"
+        );
+        assert!(
+            root.join("L100").join("leaf.txt").is_file(),
+            "level 101 must survive"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn real_root_under_stops_when_multiple_entries() {
+        let dir = tmp("realroot_multi");
+        std::fs::create_dir_all(dir.join("root")).unwrap();
+        std::fs::write(dir.join("root/a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("top.txt"), b"t").unwrap();
+        assert_eq!(real_root_under(&dir).unwrap(), dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn real_root_under_returns_dir_itself_when_empty() {
+        let dir = tmp("realroot_empty");
+        assert_eq!(real_root_under(&dir).unwrap(), dir);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
