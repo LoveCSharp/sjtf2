@@ -57,6 +57,25 @@ fn find_script(scripts_root: &Path, source_name: &str) -> Option<PathBuf> {
         })
 }
 
+/// 定位源脚本；未知源报错并列已发现名单。
+/// 注意调用时序语义（终审 Important 2）：.NET 的 `FetchSources.Get()` 在
+/// try/catch **之外**（Program.cs:425 vs 431），因此"源不存在"是硬失败，
+/// 而脚本运行期失败才是 skip。调用方须先调本函数，再调 <see cref="resolve"/>。
+pub fn script_path(source_name: &str, scripts_root: &Path) -> anyhow::Result<PathBuf> {
+    find_script(scripts_root, source_name).ok_or_else(|| {
+        let known = known_names(scripts_root);
+        let discovered = if known.is_empty() {
+            "(none)".to_string()
+        } else {
+            known.join(", ")
+        };
+        anyhow::anyhow!(
+            "unsupported fetch_source \"{source_name}\" (no {}/fetch/{source_name}{FETCH_SUFFIX} found; discovered: {discovered})",
+            scripts_root.display()
+        )
+    })
+}
+
 /// 解析包的下载计划（对齐 .NET ScriptFetchSource.ResolveAsync）。
 ///
 /// `scripts_root` 是 `<sjtf根>/scripts` 目录；脚本路径为

@@ -56,6 +56,12 @@ pub fn bootstrap(config_path: &Path) -> anyhow::Result<bool> {
 
 /// dispatch：返回进程退出码。所有命令的错误在此收敛为退出码 1。
 pub fn run(args: &[String]) -> anyhow::Result<i32> {
+    // 对齐 .NET Program.cs:18-22 —— 裸运行打印提示并退 0（specs/cli 首个场景）
+    if args.is_empty() {
+        println!("sjtf - run with --help to see available options.");
+        return Ok(0);
+    }
+
     // 注意顺序与 .NET 一致：先 bootstrap（首跑生成 config 后中止，--help/--version
     // 在首跑也会被吞掉），再解析命令。
     let config_path = paths::data_dir().join("config.toml");
@@ -67,13 +73,19 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
     }
 
     // clap 的 --help/--version 以 Err(DisplayHelp/DisplayVersion) 返回：打印后退 0；
-    // 用法错误打印后退 2（对齐 clap 惯例）。
+    // 用法错误打印后退 2。`packages` 缺子命令属于"缺子命令打帮助"：亦退 0。
     let cli = match cli::Cli::try_parse_from(
         std::iter::once("sjtf".to_string()).chain(args.iter().cloned()),
     ) {
         Ok(cli) => cli,
         Err(e) => {
             e.print().ok();
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) {
+                return Ok(0);
+            }
             return Ok(if e.use_stderr() { 2 } else { 0 });
         }
     };
@@ -127,6 +139,17 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_invocation_prints_hint_and_exits_zero() {
+        // Review Focus 修复 1（Critical）：specs/cli「不带参数运行 → 提示 + 退出码 0」
+        assert_eq!(run(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn bare_packages_prints_usage_and_exits_zero() {
+        assert_eq!(run(&["packages".to_string()]).unwrap(), 0);
+    }
 
     #[test]
     fn bootstrap_generates_then_detects_existing() {

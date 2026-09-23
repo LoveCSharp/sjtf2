@@ -66,6 +66,9 @@ pub fn install_one(name: &str, ctx: &PipelineCtx<'_>) -> Result<()> {
     let loaded = packages::load(ctx.data_dir, ctx.config, ctx.download)?;
     let pkg = lookup_pkg(&loaded, name)?;
     let source_name = read_required_string(pkg, "fetch_source", name)?;
+    // 未知 fetch_source 是硬失败（.NET Program.cs:425 在 try/catch 之外）；
+    // 仅脚本运行期失败才走 skip 分支。
+    fetch_source::script_path(&source_name, ctx.scripts_root)?;
     let config = ctx.config_json();
     let os = arch::current_os();
     let cur_arch = arch::current_arch();
@@ -636,6 +639,8 @@ pub fn upgrade_one(name: &str, ctx: &PipelineCtx<'_>) -> Result<()> {
     let loaded = packages::load(ctx.data_dir, ctx.config, ctx.download)?;
     let pkg = lookup_pkg(&loaded, name)?;
     let source_name = read_required_string(pkg, "fetch_source", name)?;
+    // 同 install_one：未知源硬失败（.NET parity）
+    fetch_source::script_path(&source_name, ctx.scripts_root)?;
     let config = ctx.config_json();
     let os = arch::current_os();
     let cur_arch = arch::current_arch();
@@ -2081,10 +2086,30 @@ mod tests {
             std::fs::remove_dir_all(&e.root).ok();
         }
     }
+
+    #[test]
+    fn install_unknown_fetch_source_fails_hard() {
+        // Review fix Important 2: unknown fetch_source must hard-fail
+        // (.NET Program.cs:425 sits outside the try), not silently skip.
+        let e = env("bad_source");
+        e.write_pkgs(
+            r#"{"x": {"repo":"d/x","pkg_install_relative_dir":"demos/x","fetch_source":"nope"}}"#,
+        );
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        let err = install_one("x", &ctx).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported fetch_source"),
+            "err: {err}"
+        );
+        std::fs::remove_dir_all(&e.root).ok();
+    }
 }
 
 #[cfg(test)]
 mod view_tests {
+
     use super::*;
     use std::collections::HashSet;
 
@@ -2148,4 +2173,5 @@ mod view_tests {
             "vscode*co"
         );
     }
+
 }
