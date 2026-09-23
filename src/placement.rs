@@ -120,6 +120,40 @@ fn split_command_line(line: &str) -> Vec<String> {
     args
 }
 
+/// 按 pkg.file_mode_0755 给安装目录内的文件设置 0755（仅 unix）。
+/// 文件不存在打 warning 并继续；设置失败打 warning。Windows 上整体 no-op。
+/// 路径相对 install_full（安装目录），时序在 place_asset 之后。
+pub fn apply_file_permissions(pkg: &serde_json::Value, install_full: &Path) {
+    #[cfg(windows)]
+    {
+        // Windows 上整体 no-op（.NET 显式 early-return 的等价物）
+        let _ = (pkg, install_full);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(list) = pkg.get("file_mode_0755").and_then(|v| v.as_array()) else {
+            return;
+        };
+        for item in list {
+            let Some(rel) = item.as_str() else { continue };
+            if rel.is_empty() {
+                continue;
+            }
+            let full = install_full.join(rel);
+            if !full.is_file() {
+                eprintln!("warning: file_mode_0755 path not found: {}", full.display());
+                continue;
+            }
+            match std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755)) {
+                Ok(()) => println!("chmod 0755 {}", full.display()),
+                Err(e) => eprintln!("warning: failed to chmod {}: {e}", full.display()),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +387,62 @@ mod tests {
             ]
         );
         assert!(split_command_line("").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_mode_0755_sets_executable_bits_and_warns_for_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("chmod");
+        let install_full = dir.join("install");
+        std::fs::create_dir_all(&install_full).unwrap();
+        std::fs::write(install_full.join("build.sh"), b"echo hi").unwrap();
+        std::fs::write(install_full.join("keep.txt"), b"keep").unwrap();
+
+        let pkg = serde_json::json!({
+            "file_mode_0755": ["missing/nope.sh", "build.sh", 42]
+        });
+        apply_file_permissions(&pkg, &install_full);
+
+        let mode = std::fs::metadata(install_full.join("build.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755, "expected 0755, got {mode:o}");
+        // 未列出的文件不得获得可执行位（不假设 umask 下的具体权限位）
+        let keep = std::fs::metadata(install_full.join("keep.txt"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(keep & 0o111, 0, "unlisted file must not become executable");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_mode_0755_absent_is_noop() {
+        let dir = tmp("chmod_absent");
+        let install_full = dir.join("install");
+        std::fs::create_dir_all(&install_full).unwrap();
+        std::fs::write(install_full.join("a.txt"), b"a").unwrap();
+        apply_file_permissions(&serde_json::json!({"other": 1}), &install_full);
+        apply_file_permissions(&serde_json::json!({}), &install_full);
+        assert!(install_full.join("a.txt").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_mode_0755_is_noop_on_windows() {
+        let dir = tmp("chmod_win");
+        let install_full = dir.join("install");
+        std::fs::create_dir_all(&install_full).unwrap();
+        std::fs::write(install_full.join("build.sh"), b"echo hi").unwrap();
+        apply_file_permissions(
+            &serde_json::json!({"file_mode_0755": ["build.sh", "missing.sh"]}),
+            &install_full,
+        );
+        assert!(install_full.join("build.sh").is_file());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
