@@ -1,0 +1,63 @@
+      Name                 Description
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+      alacritty            A fast, cross-platform, OpenGL terminal emulator
+      atuin                magical shell history
+      atuin-server         magical shell history
+      bat                  Cat clone with syntax highlighting and Git integration
+      bottom               Cross-platform graphical process/system monitor
+      carapace             Multi-shell tab completion generator for CLI tools
+      cc-switch            The All-in-One Manager for Claude Code, Claude Desktop, Codex, Gemini CLI, Grok Build, OpenCode, OpenClaw & Hermes Agent
+      codex                a coding agent from OpenAI that runs locally on your computer.
+      copyq                an advanced clipboard manager with powerful editing and scripting features.
+      dasel                Dasel (short for Data-Select) is a command-line tool and library for querying, modifying, and transforming data structures such as JSON, YAML, TOML, XML, CSV, and KDL.
+      delta                A syntax-highlighting pager for git, diff, and grep output
+      duf                  Better df alternative with colorful output
+      dust                 More intuitive version of du that shows disk usage
+      edit                 Simple text editor for Windows inspired by MS-DOS Editor
+      eza                  Modern replacement for ls with colors and Git integration
+      fd                   Simple, fast and user-friendly alternative to find
+      fnm                  Fast and simple Node.js version manager
+      fresh                A modern, full-featured terminal text editor, with zero configuration.
+      fzf                  Command-line fuzzy finder
+      g                    Simple Go version manager for Windows, Linux and macOS
+      git                  Distributed version control system
+      gitui                GitUI provides you with the comfort of a git GUI but right in your terminal
+      gomi                 A Safer Alternative to the UNIX rm Command!
+      gping                Ping, but with a graph.
+      jcode                The most RAM efficient harness.The most most intelligent harness.
+      jq                   Lightweight command-line JSON processor
+      just                 Just a command runner
+      lapce                Lightning-fast And Powerful Code Editor
+      lazygit              A simple terminal UI for git commands
+      lf                   Terminal file manager written in Go
+      lnav                 The Logfile Navigator is a log file viewer for the terminal.
+      lolcrab*c            make your life more colorful, still boring but more colorful
+      microsoft-coreutils  Cross-platform Unix core utilities for Windows by Microsoft
+      neovim               Neovim is a modern, extensible fork of Vim focused on usability, API access and plugin ecosystem.
+      notepad3             Lightweight Scintilla-based text editor with syntax highlighting
+      notepad4             a light-weight Scintilla based text editor for Windows
+      nushell              A new type of shell that works with structured data
+      oh-my-posh           Cross-platform prompt theme engine for any shell
+      opencode             AI-powered coding assistant that runs in your terminal
+      ouch                 stands for Obvious Unified Compression Helper.
+      pi                   Pi is a minimal agent harness.
+      powershell           PowerShell is a cross‑platform task‑automation shell and scripting language built on .NET, for system administration and command‑line work.
+      procs                Modern replacement for ps with colorized output
+      pueue                A command-line task management tool for sequential and parallel execution of long-running tasks
+      pueued               A command-line task management tool for sequential and parallel execution of long-running tasks
+      ripgrep              Fast line-oriented search tool that recursively searches directories
+      rtk                  CLI toolkit for AI-assisted development workflows
+      sd                   Intuitive find and replace CLI tool
+      starship             Cross-shell prompt customizable in milliseconds
+      superfile            A fancy, modern terminal file manager.
+      uv                   Fast Python package installer and resolver written in Rust
+      vscode               Visual Studio Code - lightweight source code editor by Microsoft
+      windows-terminal     Windows Terminal
+      witr                 Cross‑platform CLI tool to trace process ancestry and reveal why a process, service or port is running on your system.
+      xh                   A friendly and fast tool for sending HTTP requests
+      yazi                 Blazing fast terminal file manager written in Rust
+      yq                   A lightweight and portable command-line YAML, JSON, INI and XML processor.
+      zed                  High-performance multiplayer code editor from the creators of Atom
+      zellij               A terminal workspace with batteries included
+      ziggity              A fast terminal UI for Git, written in Zig.
+      zoxide               Smarter cd command that learns your habits
