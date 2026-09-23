@@ -485,18 +485,141 @@ fn split_command_line(line: &str) -> Vec<String> {
     args
 }
 
-// ---- Task 8.1 接线桩（8.4/8.7 替换；main.rs 的 run 引用它们）----
+// ---- 列表与表格输出（Task 8.7）----
 
-pub fn cmd_packages_list(_ctx: &PipelineCtx<'_>) -> anyhow::Result<i32> {
-    anyhow::bail!("packages list not implemented yet (Task 8.7)")
+/// 名称展示后缀：仅 custom → `*c`；custom 覆盖 base → `*co`（两集合小写）。
+pub(crate) fn display_name(
+    name: &str,
+    new_keys: &std::collections::HashSet<String>,
+    overridden_keys: &std::collections::HashSet<String>,
+) -> String {
+    let lower = name.to_lowercase();
+    if overridden_keys.contains(&lower) {
+        format!("{name}*co")
+    } else if new_keys.contains(&lower) {
+        format!("{name}*c")
+    } else {
+        name.to_string()
+    }
 }
 
-pub fn cmd_packages_update(_ctx: &PipelineCtx<'_>) -> anyhow::Result<i32> {
-    anyhow::bail!("packages update not implemented yet (Task 8.7)")
+fn render_table(headers: &[&str], rows: &[Vec<String>], title_empty: &str) -> String {
+    if rows.is_empty() {
+        return title_empty.to_string();
+    }
+    // 按字符数计宽（中文对齐限制：Spectre 亦用 cell 宽度近似）
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let fmt_row = |cells: &[String]| -> String {
+        let mut out = String::from("      ");
+        for (i, cell) in cells.iter().enumerate() {
+            out.push_str(cell);
+            if i + 1 < cells.len() {
+                let pad = widths[i] - cell.chars().count();
+                out.push_str(&" ".repeat(pad + 2));
+            }
+        }
+        out.trim_end().to_string()
+    };
+    let total: usize = widths.iter().sum::<usize>() + (widths.len() - 1) * 2 + 6;
+    let rule = "━".repeat(total);
+    let mut out = fmt_row(&headers.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    out.push('\n');
+    out.push_str(&rule);
+    for row in rows {
+        out.push('\n');
+        out.push_str(&fmt_row(row));
+    }
+    out
 }
 
-pub fn cmd_list(_ctx: &PipelineCtx<'_>) -> anyhow::Result<i32> {
-    anyhow::bail!("list not implemented yet (Task 8.7)")
+/// `packages list` 表格（Name/Description）。空集合渲染 `packages:\n  (none)`。
+pub fn render_packages_table(rows: &[(String, String)]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|(n, d)| vec![n.clone(), d.clone()])
+        .collect();
+    render_table(&["Name", "Description"], &rows, "packages:\n  (none)")
+}
+
+/// `list` 表格（Name/Version/Description）。空集合渲染 `installed:\n  (none)`。
+pub fn render_installed_table(rows: &[(String, String, String)]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|(n, v, d)| vec![n.clone(), v.clone(), d.clone()])
+        .collect();
+    render_table(
+        &["Name", "Version", "Description"],
+        &rows,
+        "installed:\n  (none)",
+    )
+}
+
+fn description_of(pkg: &serde_json::Value) -> String {
+    pkg.get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// `packages list`：按名称 OrdinalIgnoreCase 排序，*c/*co 后缀标注来源。
+pub fn cmd_packages_list(ctx: &PipelineCtx) -> anyhow::Result<i32> {
+    let loaded: crate::packages::LoadedPackages =
+        crate::packages::load(ctx.data_dir, ctx.config, ctx.download)?;
+    let mut rows: Vec<(String, String)> = loaded
+        .root
+        .iter()
+        .map(|(name, pkg)| {
+            (
+                display_name(name, &loaded.new_keys, &loaded.overridden_keys),
+                description_of(pkg),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|a| a.0.to_lowercase());
+    println!("{}", render_packages_table(&rows));
+    Ok(0)
+}
+
+/// `packages update`：从 remote_url 下载最新 pkgs.json。
+pub fn cmd_packages_update(ctx: &PipelineCtx) -> anyhow::Result<i32> {
+    let remote = ctx.config.pkgs_remote_url();
+    if remote.is_empty() {
+        anyhow::bail!("remote_url is not set in config.toml [pkgs]");
+    }
+    let dest = ctx.data_dir.join("pkgs.json");
+    crate::packages::update_remote(&remote, &dest, ctx.config, ctx.download)?;
+    println!("pkgs: updated {}", dest.display());
+    Ok(0)
+}
+
+/// `list`：installed.json + pkgs.json 描述合并展示。
+pub fn cmd_list(ctx: &PipelineCtx) -> anyhow::Result<i32> {
+    let installed = crate::installed::load(&ctx.data_dir.join("installed.json"))?;
+    let loaded: crate::packages::LoadedPackages =
+        crate::packages::load(ctx.data_dir, ctx.config, ctx.download)?;
+    let mut rows: Vec<(String, String, String)> = installed
+        .iter()
+        .map(|(name, info)| {
+            let desc = loaded
+                .root
+                .get(name)
+                .map(description_of)
+                .unwrap_or_default();
+            (
+                display_name(name, &loaded.new_keys, &loaded.overridden_keys),
+                info.version.clone(),
+                desc,
+            )
+        })
+        .collect();
+    rows.sort_by_key(|a| a.0.to_lowercase());
+    println!("{}", render_installed_table(&rows));
+    Ok(0)
 }
 
 /// 升级单个包（对齐 .NET Program.cs UpgradeOneAsync，634-692 行）。
@@ -1957,5 +2080,72 @@ mod tests {
             assert!(err.to_string().contains("favorites.json"), "err: {err}");
             std::fs::remove_dir_all(&e.root).ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn packages_table_renders_header_and_rows() {
+        let rows = vec![
+            ("fnm".to_string(), "Fast Node manager".to_string()),
+            ("uv".to_string(), "Python tool".to_string()),
+        ];
+        assert_eq!(
+            render_packages_table(&rows),
+            "      Name  Description
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+      fnm   Fast Node manager\n      uv    Python tool"
+        );
+    }
+
+    #[test]
+    fn packages_table_empty() {
+        assert_eq!(render_packages_table(&[]), "packages:\n  (none)");
+    }
+
+    #[test]
+    fn installed_table_renders_three_columns() {
+        let rows = vec![(
+            "fnm".to_string(),
+            "v1.0.0".to_string(),
+            "Node manager".to_string(),
+        )];
+        assert_eq!(
+            render_installed_table(&rows),
+            "      Name  Version  Description
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+      fnm   v1.0.0   Node manager"
+        );
+    }
+
+    #[test]
+    fn installed_table_empty() {
+        assert_eq!(render_installed_table(&[]), "installed:\n  (none)");
+    }
+
+    #[test]
+    fn display_name_suffixes() {
+        let new: HashSet<String> = ["mytool".to_string()].into_iter().collect();
+        let overridden: HashSet<String> = ["vscode".to_string()].into_iter().collect();
+        assert_eq!(display_name("fnm", &new, &overridden), "fnm");
+        assert_eq!(display_name("mytool", &new, &overridden), "mytool*c");
+        assert_eq!(display_name("vscode", &new, &overridden), "vscode*co");
+        // 大小写不敏感查询
+        assert_eq!(display_name("MyTool", &new, &overridden), "MyTool*c");
+        // *co 优先于 *c（同时命中时视为覆盖）
+        assert_eq!(
+            display_name(
+                "vscode",
+                &["vscode".to_string()]
+                    .into_iter()
+                    .collect::<HashSet<String>>(),
+                &overridden
+            ),
+            "vscode*co"
+        );
     }
 }
