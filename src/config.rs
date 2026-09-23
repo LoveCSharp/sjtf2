@@ -114,6 +114,52 @@ pub fn load_user_agent(config_path: &Path) -> String {
         .to_string()
 }
 
+/// 首跑生成的默认配置模板。注意：不含 [aria2] 段、不含 aria2_enable
+/// （迁移后 aria2 已移除，见 proposal.md BREAKING 一节）。
+pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"[general]
+install_dir = "{install_dir}"
+
+[pkgs]
+remote_url = "https://cdn.jsdelivr.net/gh/LoveCSharp/sjtf@main/pkgs.json"
+
+[download]
+max_connection_per_server = 10  # 1 ~ 16
+split = 10                      # 1 ~ 16
+min_split_size = 1              # 1 ~ 1024
+
+[github]
+token_classic = "put your classic token here"
+proxy = "https://gh-proxy.com"
+
+[http.request.header]
+user_agent = "{user_agent}"
+"#;
+
+/// 默认 install_dir：Windows 固定 `D:\\sjtf_pkgs`（TOML 转义文本），
+/// Linux/macOS 用 `{home}/dev`（对齐 .NET 行为；home 取 $HOME，缺失回落 "."）。
+pub fn default_install_dir() -> String {
+    if cfg!(windows) {
+        return "D:\\\\sjtf_pkgs".to_string();
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    format!("{home}/dev")
+}
+
+/// 确保 config.toml 存在：不存在则写默认配置并返回 true（首跑）；已存在返回 false。
+pub fn ensure_default_config(config_path: &Path) -> anyhow::Result<bool> {
+    if config_path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let content = DEFAULT_CONFIG_TEMPLATE
+        .replace("{install_dir}", &default_install_dir())
+        .replace("{user_agent}", DEFAULT_USER_AGENT);
+    std::fs::write(config_path, content)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +276,38 @@ user_agent = "Custom/1.0"
         let err = cfg.install_dir().unwrap_err();
         assert!(err.to_string().contains("install_dir not set"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn first_run_generates_config_without_aria2() {
+        let dir = tmp_dir("gen");
+        let path = dir.join("config.toml");
+        assert!(ensure_default_config(&path).unwrap());
+        assert!(!ensure_default_config(&path).unwrap(), "second call must be false");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[aria2]"), "template must not contain [aria2] section");
+        assert!(!text.contains("aria2_enable"), "template must not contain aria2_enable");
+        assert!(text.contains("[download]"));
+        assert!(text.contains("max_connection_per_server"));
+        assert!(text.contains("[http.request.header]"));
+        assert!(text.contains(&format!("install_dir = \"{}\"", default_install_dir())));
+        // 生成物必须可被本模块重新解析（TOML 会把 \\ 反转义为 \，比较反转义形态）
+        let cfg = load_from_file(&path).unwrap();
+        let expected = default_install_dir().replace("\\\\", "\\");
+        assert_eq!(cfg.install_dir().unwrap(), expected);
+        assert_eq!(cfg.max_connection_per_server(), 10);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn default_install_dir_is_platform_appropriate() {
+        let dir = default_install_dir();
+        assert!(!dir.is_empty());
+        if cfg!(windows) {
+            assert_eq!(dir, "D:\\\\sjtf_pkgs"); // TOML 文本 → 解析为 D:\sjtf_pkgs
+        } else {
+            assert!(dir.ends_with("/dev"), "expected home/dev, got {dir}");
+        }
     }
 }
