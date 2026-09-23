@@ -46,10 +46,10 @@ pub fn bootstrap(config_path: &Path) -> anyhow::Result<bool> {
         return Ok(true);
     }
     // 对齐 .NET Program.cs:8 —— 每次启动确保 shims 目录存在
-    if let Ok(cfg) = config::load_from_file(config_path) {
-        if let Ok(root) = cfg.install_dir() {
-            let _ = std::fs::create_dir_all(Path::new(&root).join("shims"));
-        }
+    if let Ok(cfg) = config::load_from_file(config_path)
+        && let Ok(root) = cfg.install_dir()
+    {
+        let _ = std::fs::create_dir_all(Path::new(&root).join("shims"));
     }
     Ok(false)
 }
@@ -60,13 +60,17 @@ pub fn run(args: &[String]) -> anyhow::Result<i32> {
     // 在首跑也会被吞掉），再解析命令。
     let config_path = paths::data_dir().join("config.toml");
     if bootstrap(&config_path)? {
-        eprintln!("config.toml was generated for the first time. Please review and adjust settings (e.g. install_dir) before running sjtf again.");
+        eprintln!(
+            "config.toml was generated for the first time. Please review and adjust settings (e.g. install_dir) before running sjtf again."
+        );
         return Ok(1);
     }
 
     // clap 的 --help/--version 以 Err(DisplayHelp/DisplayVersion) 返回：打印后退 0；
     // 用法错误打印后退 2（对齐 clap 惯例）。
-    let cli = match cli::Cli::try_parse_from(std::iter::once("sjtf".to_string()).chain(args.iter().cloned())) {
+    let cli = match cli::Cli::try_parse_from(
+        std::iter::once("sjtf".to_string()).chain(args.iter().cloned()),
+    ) {
         Ok(cli) => cli,
         Err(e) => {
             e.print().ok();

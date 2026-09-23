@@ -1,12 +1,28 @@
-//! install 流水线（Task 8.2–8.7 逐步填充）。
-//! 本文件当前为 Task 8.1 的接线桩：PipelineCtx 结构体 + 各命令入口桩，
-//! 让 main.rs 可编译、cli 测试可运行；8.2–8.7 逐个替换为真实实现。
+//! install / uninstall / upgrade / favorites 四条流水线与下载摘要校验编排。
+//! 逐行对齐 .NET 版 Program.cs（InstallOneAsync / UninstallOneAsync /
+//! UpgradeOneAsync / 四个命令编排）与 InstallHelpers.cs
+//! （DownloadAndVerifyAsync、六个 Run*Script 钩子执行器）。
+//! 全同步：禁 async/await、禁 tokio（design.md D1、Global Constraints #17）。
 
-use crate::config::SjtfConfig;
-use crate::packages::DownloadFn;
-use std::path::Path;
+use crate::arch;
+use crate::config::{self, SjtfConfig};
+use crate::fetch_source;
+use crate::installed::{self, InstalledInfo};
+use crate::model::DownloadPlan;
+use crate::packages::{self, DownloadFn, LoadedPackages};
+use crate::placement;
+use crate::script;
+use crate::shims;
+use crate::util;
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 
-/// 流水线共享上下文（签名与 Task 8b 的契约一字不差）。
+/// 流水线运行上下文：所有路径经参数注入。
+/// 生产环境由 Task 8.1/8a 的 run 组装（data_dir = paths::data_dir()、
+/// cache_dir = paths::cache_dir()、scripts_root = <sjtf根>/scripts、
+/// install_root = config.install_dir()、download = download::download_chunked）；
+/// 测试用临时目录。
 pub struct PipelineCtx<'a> {
     pub data_dir: &'a Path,
     pub cache_dir: &'a Path,
@@ -16,7 +32,335 @@ pub struct PipelineCtx<'a> {
     pub download: DownloadFn,
 }
 
-// ---- Task 8.1 接线桩（8.2–8.7 替换）----
+impl<'a> PipelineCtx<'a> {
+    fn installed_path(&self) -> PathBuf {
+        self.data_dir.join("installed.json")
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.data_dir.join("config.toml")
+    }
+
+    fn hooks_dir(&self) -> PathBuf {
+        self.scripts_root.join("hooks")
+    }
+
+    /// 脚本侧注入的 config map（钩子与 fetch 脚本共用，Global Constraints #10）。
+    fn config_json(&self) -> Value {
+        script::toml_config_to_json(&self.config_path())
+    }
+
+    /// 钩子脚本路径：`{scripts_root}/hooks/{name}-{os}-{arch}-{phase}.rhai`
+    /// （Global Constraints #8；Task 7.4 迁移的钩子脚本落点）。
+    fn hook_script_path(&self, name: &str, phase: &str) -> PathBuf {
+        self.hooks_dir().join(format!(
+            "{name}-{}-{}-{phase}.rhai",
+            arch::current_os(),
+            arch::current_arch()
+        ))
+    }
+}
+
+/// 安装单个包（对齐 .NET Program.cs InstallOneAsync，416-478 行）。
+pub fn install_one(name: &str, ctx: &PipelineCtx<'_>) -> Result<()> {
+    let loaded = packages::load(ctx.data_dir, ctx.config, ctx.download)?;
+    let pkg = lookup_pkg(&loaded, name)?;
+    let source_name = read_required_string(pkg, "fetch_source", name)?;
+    let config = ctx.config_json();
+    let os = arch::current_os();
+    let cur_arch = arch::current_arch();
+
+    let installed_path = ctx.installed_path();
+    let mut installed = installed::load(&installed_path)?;
+
+    println!("{name}: fetching latest version info...");
+    let plan = match fetch_source::resolve(
+        &source_name,
+        ctx.scripts_root,
+        pkg,
+        &config,
+        os,
+        cur_arch,
+        ctx.install_root,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => {
+            // 对齐 .NET 的 catch 分支：fetch 失败只跳过该包（不当成包级错误）
+            println!("skip {name}: {}", util::root_cause_msg(&e));
+            return Ok(());
+        }
+    };
+
+    let install_rel = read_required_string(pkg, "pkg_install_relative_dir", name)?;
+    let install_full = ctx.install_root.join(&install_rel);
+    std::fs::create_dir_all(&install_full)
+        .with_context(|| format!("{name}: failed to create {}", install_full.display()))?;
+
+    // skip-if-uptodate：版本相同则跳过，但 type / installer 的 uninstall 字段
+    // 与本次解析不一致时先刷新 installed.json 再跳过（specs/cli：迁移场景）。
+    let same_version = installed
+        .get(name)
+        .map(|current| current.version == plan.version)
+        .unwrap_or(false);
+    if same_version {
+        let needs_update = {
+            let current = &installed[name];
+            current.pkg_type != plan.pkg_type
+                || (plan.pkg_type == "installer"
+                    && (current.uninstall_program != plan.uninstall_program
+                        || current.uninstall_params != plan.uninstall_params))
+        };
+        if needs_update {
+            installed.insert(name.to_string(), record_for(&plan));
+            installed::save(&installed_path, &installed)?;
+        }
+        println!("{}: {} is already installed, skipping", name, plan.version);
+        return Ok(());
+    }
+
+    // 下载 + 摘要校验（Task 8.3）；失败向上传播，installed.json 不得写入（Review Focus #5）
+    let dl_path = download_and_verify(ctx, name, &plan, os, cur_arch)?;
+
+    run_hook(
+        ctx,
+        name,
+        pkg,
+        "before_install",
+        "beforeInstall",
+        &install_full,
+        true,
+    )?;
+    placement::place_asset(name, pkg, &plan, &dl_path, ctx.install_root, &install_full)?;
+    placement::apply_file_permissions(pkg, &install_full);
+    shims::remove_desktop_shortcuts(pkg, os)?;
+    shims::create_shims(pkg, os, ctx.install_root, &install_full)?;
+    run_hook(
+        ctx,
+        name,
+        pkg,
+        "after_install",
+        "afterInstall",
+        &install_full,
+        true,
+    )?;
+
+    installed.insert(name.to_string(), record_for(&plan));
+    installed::save(&installed_path, &installed)?;
+    println!("{}: installed {}", name, plan.version);
+    Ok(())
+}
+
+/// 从加载后的 pkgs 根表按名取包定义（精确匹配，对齐 .NET JsonObject 默认的
+/// 大小写敏感查找）；缺失报错。
+fn lookup_pkg<'a>(loaded: &'a LoadedPackages, name: &str) -> Result<&'a Value> {
+    loaded
+        .root
+        .get(name)
+        .ok_or_else(|| anyhow::anyhow!("package \"{name}\" not found in pkgs.json"))
+}
+
+/// 对齐 .NET InstallHelpers.ReadRequiredString：值缺失或不是字符串 →
+/// `{name}: {key} missing`。
+fn read_required_string(pkg: &Value, key: &str, name: &str) -> Result<String> {
+    match pkg.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => anyhow::bail!("{name}: {key} missing"),
+    }
+}
+
+/// installed.json 记录：installer 类型才带 uninstall 字段（Global Constraints #15）。
+fn record_for(plan: &DownloadPlan) -> InstalledInfo {
+    let mut info = InstalledInfo {
+        version: plan.version.clone(),
+        pkg_type: plan.pkg_type.clone(),
+        ..Default::default()
+    };
+    if plan.pkg_type == "installer" {
+        info.uninstall_program = plan.uninstall_program.clone();
+        info.uninstall_params = plan.uninstall_params.clone();
+    }
+    info
+}
+
+/// 执行一个钩子脚本（对齐 InstallHelpers.cs 459-642 的六个 Run*Script）：
+/// 脚本缺失即静默跳过；存在则打印 `{name}: running {phase（连字符）} script`
+/// 并调用 `script::invoke_hook`。报错时上下文带包名 + 钩子名 + 脚本路径
+/// （Review Focus #5）。`ensure_shims` 对齐 .NET：install/upgrade 钩子执行前
+/// 确保 shims 目录存在。
+fn run_hook(
+    ctx: &PipelineCtx<'_>,
+    name: &str,
+    pkg: &Value,
+    phase: &str,
+    entry_fn: &str,
+    install_full: &Path,
+    ensure_shims: bool,
+) -> Result<()> {
+    let script_path = ctx.hook_script_path(name, phase);
+    if !script_path.is_file() {
+        return Ok(());
+    }
+    println!("{name}: running {} script", phase.replace('_', "-"));
+    if ensure_shims {
+        std::fs::create_dir_all(ctx.install_root.join("shims")).ok();
+    }
+    let config = ctx.config_json();
+    script::invoke_hook(
+        &script_path,
+        entry_fn,
+        pkg,
+        &config,
+        arch::current_os(),
+        arch::current_arch(),
+        install_full,
+        ctx.install_root,
+        &format!("{phase}/{name}"),
+    )
+    .with_context(|| {
+        format!(
+            "{name}: {phase} hook failed (script {})",
+            script_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// 下载包资产并按摘要校验（对齐 .NET InstallHelpers.DownloadAndVerifyAsync，32-88 行）：
+/// - 缓存名 `{name}-{os}-{arch}-{version}{ext}`，ext 经 `peek_filename` +
+///   `resolve_extension` 推断（Content-Disposition 优先，回落 URL 末段）；
+/// - 文件已存在则跳过下载；
+/// - 期望摘要为空或纯空白 → 打印跳过信息并返回（Global Constraints #5）；
+/// - 不匹配 → 删文件 + 重新下载一次 + 再校验；
+/// - 二次不匹配 → 报错（含 expected/got）并清理残留产物（目标文件 + `.parts_*` 目录）。
+pub fn download_and_verify(
+    ctx: &PipelineCtx<'_>,
+    name: &str,
+    plan: &DownloadPlan,
+    os: &str,
+    cur_arch: &str,
+) -> Result<PathBuf> {
+    let max_conn = ctx.config.max_connection_per_server();
+    let split = ctx.config.split();
+    let min_split = ctx.config.min_split_size();
+    // UA 只用于 peek_filename 探测建议名（download_chunked 内部自读 UA）
+    let ua = config::load_user_agent(&ctx.config_path());
+
+    let suggested = crate::download::peek_filename(&plan.download_url, &ua);
+    let ext = crate::download::resolve_extension(suggested.as_deref(), &plan.download_url);
+    let dl_path = ctx.cache_dir.join(crate::download::cache_file_name(
+        name,
+        os,
+        cur_arch,
+        &plan.version,
+        &ext,
+    ));
+
+    match download_and_verify_inner(ctx, name, plan, &dl_path, max_conn, split, min_split) {
+        Ok(path) => Ok(path),
+        Err(e) => {
+            // 对齐 .NET 的 finally { Tools.CleanupPartialDownload(dlPath); }
+            util::cleanup_partial_download(&dl_path);
+            // 用 root_cause_msg 而非 anyhow context：context 链会让 to_string()
+            // 只显示最外层消息，淹没内层真实原因（.NET 显示的是 innermost message）。
+            anyhow::bail!("{name}: download failed: {}", util::root_cause_msg(&e))
+        }
+    }
+}
+
+fn download_and_verify_inner(
+    ctx: &PipelineCtx<'_>,
+    name: &str,
+    plan: &DownloadPlan,
+    dl_path: &Path,
+    max_conn: i64,
+    split: i64,
+    min_split: i64,
+) -> Result<PathBuf> {
+    let label = Some(format!("{name}: downloading"));
+
+    if !dl_path.exists() {
+        (ctx.download)(
+            &plan.download_url,
+            dl_path,
+            label.as_deref(),
+            max_conn,
+            split,
+            min_split,
+        )?;
+    }
+
+    if plan.expected_digest.trim().is_empty() {
+        println!("{name}: no verification info (digest is empty), skipping digest verification");
+        return Ok(dl_path.to_path_buf());
+    }
+
+    println!("{name}: verifying {} digest...", plan.digest_algorithm);
+    let actual = compute_digest(dl_path, &plan.digest_algorithm)?;
+    if actual.eq_ignore_ascii_case(&plan.expected_digest) {
+        return Ok(dl_path.to_path_buf());
+    }
+
+    // 第一次不匹配：删文件、提示重新下载、再下载一次、再校验
+    let _ = std::fs::remove_file(dl_path);
+    println!("{name}: digest mismatch, re-downloading...");
+    (ctx.download)(
+        &plan.download_url,
+        dl_path,
+        label.as_deref(),
+        max_conn,
+        split,
+        min_split,
+    )?;
+
+    let actual = compute_digest(dl_path, &plan.digest_algorithm)?;
+    if actual.eq_ignore_ascii_case(&plan.expected_digest) {
+        return Ok(dl_path.to_path_buf());
+    }
+
+    anyhow::bail!(
+        "{}: {} digest mismatch after re-download (expected {}, got {actual})",
+        name,
+        plan.digest_algorithm,
+        plan.expected_digest
+    );
+}
+
+/// 以十六进制小写计算文件摘要（sha256 / sha1 / sha512 / md5），其余算法报错。
+/// 对齐 .NET InstallHelpers.ComputeDigestAsync 的算法表与 Convert.ToHexString().ToLowerInvariant()。
+fn compute_digest(path: &Path, algorithm: &str) -> Result<String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("failed to open {} for digest: {e}", path.display()))?;
+    let mut buf = [0u8; 65536];
+    match algorithm.to_ascii_lowercase().as_str() {
+        "sha256" => hash_stream::<sha2::Sha256>(&mut file, &mut buf),
+        "sha1" => hash_stream::<sha1::Sha1>(&mut file, &mut buf),
+        "sha512" => hash_stream::<sha2::Sha512>(&mut file, &mut buf),
+        "md5" => hash_stream::<md5::Md5>(&mut file, &mut buf),
+        other => anyhow::bail!(
+            "unsupported digest algorithm \"{other}\" (supported: sha256, sha1, sha512, md5)"
+        ),
+    }
+}
+
+/// 流式喂给 Digest 实现（大文件不整读内存）；输出 hex 小写。
+fn hash_stream<D: sha2::Digest>(file: &mut std::fs::File, buf: &mut [u8]) -> Result<String> {
+    use std::io::Read;
+    let mut hasher = D::new();
+    loop {
+        let n = file.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+// ---- Task 8.1 接线桩（8.4/8.7 替换；main.rs 的 run 引用它们）----
 
 pub fn cmd_packages_list(_ctx: &PipelineCtx<'_>) -> anyhow::Result<i32> {
     anyhow::bail!("packages list not implemented yet (Task 8.7)")
@@ -31,7 +375,7 @@ pub fn cmd_list(_ctx: &PipelineCtx<'_>) -> anyhow::Result<i32> {
 }
 
 pub fn run_install(_ctx: &PipelineCtx<'_>, _names: &[String]) -> anyhow::Result<i32> {
-    anyhow::bail!("install not implemented yet (Task 8.2)")
+    anyhow::bail!("install not implemented yet (Task 8.4)")
 }
 
 pub fn run_uninstall(_ctx: &PipelineCtx<'_>, _names: &[String]) -> anyhow::Result<i32> {
@@ -44,4 +388,699 @@ pub fn run_upgrade(_ctx: &PipelineCtx<'_>, _names: &[String], _all: bool) -> any
 
 pub fn favorites_sync(_ctx: &PipelineCtx<'_>) -> anyhow::Result<i32> {
     anyhow::bail!("favorites not implemented yet (Task 8.4)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download;
+    use crate::test_support::{FakeServer, Request, Response};
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// stub 下载函数写入的"资产"内容（8.3 的摘要常量与它一一对应）。
+    const ASSET_BODY: &[u8] = b"sjtf-test-asset";
+
+    /// pkgs.json 夹具：三个包名分别服务 install / upgrade / favorites / uninstall 场景。
+    const PKGS: &str = r#"{
+      "demo":  {"description":"demo",  "repo":"demo/demo",  "pkg_install_relative_dir":"demos/demo",  "fetch_source":"test"},
+      "extra": {"description":"extra", "repo":"demo/extra", "pkg_install_relative_dir":"demos/extra", "fetch_source":"test"},
+      "fav":   {"description":"fav",   "repo":"demo/fav",   "pkg_install_relative_dir":"demos/fav",   "fetch_source":"test"}
+    }"#;
+
+    /// 临时环境：data/（config.toml + pkgs.json）、cache/、scripts/{fetch,hooks}/、install_root。
+    struct TestEnv {
+        root: PathBuf,
+        data_dir: PathBuf,
+        cache_dir: PathBuf,
+        scripts_root: PathBuf,
+        install_root: PathBuf,
+    }
+
+    /// TOML 基本字符串里的反斜杠必须转义（Windows 临时路径）。
+    fn escape_toml(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "\\\\")
+    }
+
+    /// 喂给 rhai 脚本的路径统一用正斜杠（rhai 字符串里 `\` 是转义符）。
+    fn fwd(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    fn env(tag: &str) -> TestEnv {
+        let root = std::env::temp_dir().join(format!("sjtf_g8_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        let scripts_root = root.join("scripts");
+        let install_root = root.join("pkgs");
+        for dir in [
+            &data_dir,
+            &cache_dir,
+            &install_root,
+            &scripts_root.join("fetch"),
+            &scripts_root.join("hooks"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            data_dir.join("config.toml"),
+            format!(
+                "[general]\ninstall_dir = \"{}\"\n\n[pkgs]\nremote_url = \"\"\n",
+                escape_toml(&install_root)
+            ),
+        )
+        .unwrap();
+        TestEnv {
+            root,
+            data_dir,
+            cache_dir,
+            scripts_root,
+            install_root,
+        }
+    }
+
+    impl TestEnv {
+        fn write_pkgs(&self, body: &str) {
+            std::fs::write(self.data_dir.join("pkgs.json"), body).unwrap();
+        }
+
+        fn write_fetch(&self, source: &str, body: &str) {
+            std::fs::write(
+                self.scripts_root
+                    .join("fetch")
+                    .join(format!("{source}_fetch_latest.rhai")),
+                body,
+            )
+            .unwrap();
+        }
+
+        fn hook_path(&self, name: &str, phase: &str) -> PathBuf {
+            self.scripts_root.join("hooks").join(format!(
+                "{name}-{}-{}-{phase}.rhai",
+                arch::current_os(),
+                arch::current_arch()
+            ))
+        }
+
+        /// 写一个钩子脚本（入口名由 design.md D8 保留 camelCase）。
+        fn write_hook(&self, name: &str, phase: &str, entry_fn: &str, body: &str) {
+            std::fs::write(
+                self.hook_path(name, phase),
+                format!("fn {entry_fn}() {{\n{body}\n}}\n"),
+            )
+            .unwrap();
+        }
+
+        fn installed_path(&self) -> PathBuf {
+            self.data_dir.join("installed.json")
+        }
+
+        fn set_installed(&self, map: &BTreeMap<String, InstalledInfo>) {
+            installed::save(&self.installed_path(), map).unwrap();
+        }
+
+        fn cfg(&self) -> config::SjtfConfig {
+            config::load_from_file(&self.data_dir.join("config.toml")).unwrap()
+        }
+    }
+
+    /// 伪造下载引擎：把每次调用追加记录到 `cache/dl-calls.txt`（可断言"没有下载"），
+    /// 并写入固定资产字节。
+    fn stub_download(
+        _url: &str,
+        dest: &Path,
+        _label: Option<&str>,
+        _max_conn: i64,
+        _split: i64,
+        _min_split: i64,
+    ) -> Result<()> {
+        let marker = dest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("dl-calls.txt");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&marker)
+            .unwrap();
+        f.write_all(b"dl\n").unwrap();
+        std::fs::write(dest, ASSET_BODY).unwrap();
+        Ok(())
+    }
+
+    fn dl_call_count(e: &TestEnv) -> usize {
+        std::fs::read_to_string(e.cache_dir.join("dl-calls.txt"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn stub_ctx<'a>(e: &'a TestEnv, cfg: &'a config::SjtfConfig) -> PipelineCtx<'a> {
+        PipelineCtx {
+            data_dir: &e.data_dir,
+            cache_dir: &e.cache_dir,
+            scripts_root: &e.scripts_root,
+            install_root: &e.install_root,
+            config: cfg,
+            download: stub_download as DownloadFn,
+        }
+    }
+
+    fn http_ctx<'a>(e: &'a TestEnv, cfg: &'a config::SjtfConfig) -> PipelineCtx<'a> {
+        PipelineCtx {
+            data_dir: &e.data_dir,
+            cache_dir: &e.cache_dir,
+            scripts_root: &e.scripts_root,
+            install_root: &e.install_root,
+            config: cfg,
+            download: download::download_chunked as DownloadFn,
+        }
+    }
+
+    /// 最小 fetch 脚本（version/url/type 三键）。
+    fn fetch_script(url: &str, pkg_type: &str) -> String {
+        format!(
+            r#"fn fetch() {{
+        #{{
+            version: "v1.0.0",
+            url: "{url}",
+            "type": "{pkg_type}"
+        }}
+    }}
+    "#
+        )
+    }
+
+    /// installer 型 fetch 脚本（带 uninstall_program / uninstall_params）。
+    fn fetch_script_installer(url: &str) -> String {
+        format!(
+            r#"fn fetch() {{
+        #{{
+            version: "v1.0.0",
+            url: "{url}",
+            "type": "installer",
+            uninstall_program: "C:/tools/unins.exe",
+            uninstall_params: "/S"
+        }}
+    }}
+    "#
+        )
+    }
+
+    /// 供 peek_filename 的假 server：GET 返回 Content-Disposition（建议名 demo.zip）。
+    fn peek_server() -> FakeServer {
+        FakeServer::spawn(|req: &Request| {
+            assert_eq!(req.method, "GET");
+            Response {
+                status: 200,
+                headers: vec![(
+                    "Content-Disposition".to_string(),
+                    "attachment; filename=\"demo.zip\"".to_string(),
+                )],
+                body: ASSET_BODY.to_vec(),
+            }
+        })
+    }
+
+    #[test]
+    fn install_portable_executable_places_asset_and_records() {
+        let e = env("install_ok");
+        e.write_pkgs(PKGS);
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script(&srv.url("/demo.exe"), "portable-executable"),
+        );
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        install_one("demo", &ctx).unwrap();
+
+        // 1) 资源落盘：install_full/{name}.exe（place_asset 的 portable-executable 分支）
+        let placed = e.install_root.join("demos/demo/demo.exe");
+        assert_eq!(std::fs::read(&placed).unwrap(), ASSET_BODY.to_vec());
+
+        // 2) installed.json 记录 version/type；非 installer 不写 uninstall 字段
+        let map = installed::load(&e.installed_path()).unwrap();
+        let info = &map["demo"];
+        assert_eq!(info.version, "v1.0.0");
+        assert_eq!(info.pkg_type, "portable-executable");
+        assert!(info.uninstall_program.is_empty());
+        assert!(info.uninstall_params.is_empty());
+
+        // 3) 缓存文件名带 Content-Disposition 推断出的扩展名（.zip 覆盖 URL 的 .exe）
+        let cached = e.cache_dir.join(download::cache_file_name(
+            "demo",
+            arch::current_os(),
+            arch::current_arch(),
+            "v1.0.0",
+            ".zip",
+        ));
+        assert_eq!(std::fs::read(&cached).unwrap(), ASSET_BODY.to_vec());
+        assert_eq!(dl_call_count(&e), 1);
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn install_skips_when_version_matches_and_refreshes_type() {
+        let e = env("install_skip");
+        e.write_pkgs(PKGS);
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script(&srv.url("/demo.exe"), "portable-executable"),
+        );
+        let mut map = BTreeMap::new();
+        map.insert(
+            "demo".to_string(),
+            InstalledInfo {
+                version: "v1.0.0".to_string(),
+                pkg_type: String::new(),
+                ..Default::default()
+            },
+        );
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        install_one("demo", &ctx).unwrap();
+
+        // 已装同版本：type 被刷新，但不下载、不落盘（specs/cli：install 的跳过与记录刷新）
+        let after = installed::load(&e.installed_path()).unwrap();
+        assert_eq!(after["demo"].pkg_type, "portable-executable");
+        assert_eq!(after["demo"].version, "v1.0.0");
+        assert_eq!(dl_call_count(&e), 0);
+        assert!(!e.install_root.join("demos/demo/demo.exe").exists());
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn install_fetch_failure_skips_package_without_error() {
+        let e = env("install_fetch_fail");
+        e.write_pkgs(PKGS);
+        e.write_fetch(
+            "test",
+            r#"fn fetch() { throw "upstream html instead of json"; }"#,
+        );
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        // fetch 失败只跳过该包（对齐 .NET InstallOneAsync 的 catch 分支），返回 Ok
+        install_one("demo", &ctx).unwrap();
+        assert_eq!(dl_call_count(&e), 0);
+        assert!(
+            !installed::load(&e.installed_path())
+                .unwrap()
+                .contains_key("demo")
+        );
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn install_skip_refreshes_uninstall_fields_for_installer() {
+        let e = env("install_skip_installer");
+        e.write_pkgs(PKGS);
+        let srv = peek_server();
+        e.write_fetch("test", &fetch_script_installer(&srv.url("/setup.exe")));
+        let mut map = BTreeMap::new();
+        map.insert(
+            "demo".to_string(),
+            InstalledInfo {
+                version: "v1.0.0".to_string(),
+                pkg_type: "installer".to_string(),
+                uninstall_program: "old-unins.exe".to_string(),
+                uninstall_params: String::new(),
+            },
+        );
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        install_one("demo", &ctx).unwrap();
+
+        let after = installed::load(&e.installed_path()).unwrap();
+        assert_eq!(after["demo"].uninstall_program, "C:/tools/unins.exe");
+        assert_eq!(after["demo"].uninstall_params, "/S");
+        assert_eq!(dl_call_count(&e), 0);
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn after_install_hook_failure_aborts_install_without_recording() {
+        // Review Focus #5：after_install 钩子在 PlaceAsset 之后抛错 →
+        // 该包失败、错误信息含包名与钩子路径、installed.json 不得写入半成品记录。
+        let e = env("install_hook_fail");
+        e.write_pkgs(PKGS);
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script(&srv.url("/demo.exe"), "portable-executable"),
+        );
+        e.write_hook(
+            "demo",
+            "after_install",
+            "afterInstall",
+            r#"    throw "hook exploded";"#,
+        );
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        let err = install_one("demo", &ctx).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("demo"), "msg: {msg}");
+        assert!(msg.contains("after_install"), "msg: {msg}");
+        let hook_file = e.hook_path("demo", "after_install");
+        assert!(
+            msg.contains(&hook_file.to_string_lossy().to_string()),
+            "msg: {msg}"
+        );
+        // installed.json 不得写入半成品记录（记录写在钩子之后）
+        assert!(
+            !installed::load(&e.installed_path())
+                .unwrap()
+                .contains_key("demo")
+        );
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn install_hooks_run_before_and_after_place_asset() {
+        let e = env("install_hooks_order");
+        e.write_pkgs(PKGS);
+        let srv = peek_server();
+        e.write_fetch(
+            "test",
+            &fetch_script(&srv.url("/demo.exe"), "portable-executable"),
+        );
+
+        let before_marker = fwd(&e.root.join("before.state"));
+        let after_marker = fwd(&e.root.join("after.state"));
+        e.write_hook(
+            "demo",
+            "before_install",
+            "beforeInstall",
+            &format!(
+                "    if file_exists(install_dir + \"/demo.exe\") {{ write_file(\"{before_marker}\", \"already-placed\"); }} else {{ write_file(\"{before_marker}\", \"not-yet\"); }}"
+            ),
+        );
+        e.write_hook(
+            "demo",
+            "after_install",
+            "afterInstall",
+            &format!(
+                "    if file_exists(install_dir + \"/demo.exe\") {{ write_file(\"{after_marker}\", \"placed\"); }} else {{ write_file(\"{after_marker}\", \"missing\"); }}"
+            ),
+        );
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        install_one("demo", &ctx).unwrap();
+
+        // before_install 在落盘前执行；after_install 在落盘后执行（Global Constraints #8）
+        assert_eq!(
+            std::fs::read_to_string(e.root.join("before.state")).unwrap(),
+            "not-yet"
+        );
+        assert_eq!(
+            std::fs::read_to_string(e.root.join("after.state")).unwrap(),
+            "placed"
+        );
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn install_missing_package_errors_with_name() {
+        let e = env("install_missing_pkg");
+        e.write_pkgs(PKGS);
+        e.write_fetch(
+            "test",
+            &fetch_script("http://127.0.0.1:1/x.exe", "portable-executable"),
+        );
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        let err = install_one("nope", &ctx).unwrap_err();
+        assert!(
+            err.to_string().contains("package \"nope\" not found"),
+            "err: {err}"
+        );
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    // ---------- Task 8.3: download_and_verify ----------
+
+    /// ASSET_BODY 的四种摘要（本机 Get-FileHash 实测值，hex 小写）。
+    const SHA256_ASSET: &str = "7dfecfc7695324a015b5b800a88354119ae5c0f90e9e8c94a21b0d853befabf5";
+    const SHA1_ASSET: &str = "110445247288bfa905f6f031cd1fab9d5a6a2a16";
+    const SHA512_ASSET: &str = "be45365136b769cd773108d6d3787569b4a904d23b21fc31d4a888e5e1daf06e779ba66253b39f4689577383519184e72c99941398bcb1369038b76d92ad6074";
+    const MD5_ASSET: &str = "27f6200df8f51402b5be09b43e383f61";
+    /// 损坏字节（摘要必然不匹配）。
+    const BAD_BODY: &[u8] = b"corrupted-bytes";
+
+    fn plan_for(url: &str, algorithm: &str, digest: &str) -> DownloadPlan {
+        DownloadPlan {
+            version: "v1.0.0".to_string(),
+            download_url: url.to_string(),
+            digest_algorithm: algorithm.to_string(),
+            expected_digest: digest.to_string(),
+            pkg_type: "portable-executable".to_string(),
+            install_program: String::new(),
+            install_params: String::new(),
+            uninstall_program: String::new(),
+            uninstall_params: String::new(),
+        }
+    }
+
+    /// 单流假 server：HEAD 返回大小（不声明 Range），GET 返回 body。
+    fn asset_server(body: Vec<u8>) -> FakeServer {
+        FakeServer::spawn(move |req: &Request| {
+            let len = body.len().to_string();
+            if req.method == "HEAD" {
+                return Response {
+                    status: 200,
+                    headers: vec![("Content-Length".to_string(), len)],
+                    body: Vec::new(),
+                };
+            }
+            Response {
+                status: 200,
+                headers: vec![("Content-Length".to_string(), len)],
+                body: body.clone(),
+            }
+        })
+    }
+
+    /// 第一次下载给坏字节、重下载给好字节（peek 请求带 Content-Disposition）。
+    fn flaky_server() -> FakeServer {
+        let peeked = std::sync::atomic::AtomicBool::new(false);
+        let downloads = AtomicUsize::new(0);
+        FakeServer::spawn(move |req: &Request| {
+            if req.method == "HEAD" {
+                return Response {
+                    status: 200,
+                    headers: vec![("Content-Length".to_string(), ASSET_BODY.len().to_string())],
+                    body: Vec::new(),
+                };
+            }
+            if !peeked.swap(true, Ordering::SeqCst) {
+                // 第一次 GET 是 peek_filename：给 Content-Disposition（扩展名 .zip）
+                return Response {
+                    status: 200,
+                    headers: vec![(
+                        "Content-Disposition".to_string(),
+                        "attachment; filename=\"asset.zip\"".to_string(),
+                    )],
+                    body: ASSET_BODY.to_vec(),
+                };
+            }
+            let n = downloads.fetch_add(1, Ordering::SeqCst);
+            let body: Vec<u8> = if n == 0 {
+                BAD_BODY.to_vec()
+            } else {
+                ASSET_BODY.to_vec()
+            };
+            Response {
+                status: 200,
+                headers: vec![("Content-Length".to_string(), body.len().to_string())],
+                body,
+            }
+        })
+    }
+
+    fn cache_name(version: &str, ext: &str) -> String {
+        download::cache_file_name(
+            "demo",
+            arch::current_os(),
+            arch::current_arch(),
+            version,
+            ext,
+        )
+    }
+
+    #[test]
+    fn compute_digest_returns_lowercase_hex_for_supported_algorithms() {
+        let f = std::env::temp_dir().join(format!("sjtf_g8_digest_{}.bin", std::process::id()));
+        std::fs::write(&f, ASSET_BODY).unwrap();
+        assert_eq!(compute_digest(&f, "sha256").unwrap(), SHA256_ASSET);
+        assert_eq!(compute_digest(&f, "sha1").unwrap(), SHA1_ASSET);
+        // 算法名大小写不敏感（对齐 .NET ToLowerInvariant）
+        assert_eq!(compute_digest(&f, "SHA512").unwrap(), SHA512_ASSET);
+        assert_eq!(compute_digest(&f, "Md5").unwrap(), MD5_ASSET);
+        let err = compute_digest(&f, "whirlpool").unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported digest algorithm"),
+            "err: {err}"
+        );
+        std::fs::remove_file(&f).ok();
+    }
+
+    #[test]
+    fn download_and_verify_accepts_all_four_algorithms_and_ignores_case() {
+        for (algo, expected) in [
+            ("sha256", SHA256_ASSET),
+            ("sha1", SHA1_ASSET),
+            ("sha512", SHA512_ASSET),
+            ("md5", MD5_ASSET),
+            ("SHA256", SHA256_ASSET), // 期望摘要大写也要匹配（Global Constraints #5）
+        ] {
+            let e = env("dv_algo");
+            let cfg = e.cfg();
+            let ctx = http_ctx(&e, &cfg);
+            let srv = asset_server(ASSET_BODY.to_vec());
+            let digest = if algo == "SHA256" {
+                expected.to_uppercase()
+            } else {
+                expected.to_string()
+            };
+            let plan = plan_for(&srv.url("/asset.zip"), algo, &digest);
+            let path = download_and_verify(
+                &ctx,
+                "demo",
+                &plan,
+                arch::current_os(),
+                arch::current_arch(),
+            )
+            .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), ASSET_BODY.to_vec());
+            std::fs::remove_dir_all(&e.root).ok();
+        }
+    }
+
+    #[test]
+    fn download_and_verify_skips_verification_when_digest_empty() {
+        let e = env("dv_empty");
+        let cfg = e.cfg();
+        let ctx = http_ctx(&e, &cfg);
+        let srv = asset_server(ASSET_BODY.to_vec());
+        for digest in ["", "   "] {
+            let plan = plan_for(&srv.url("/asset.zip"), "sha256", digest);
+            let path = download_and_verify(
+                &ctx,
+                "demo",
+                &plan,
+                arch::current_os(),
+                arch::current_arch(),
+            )
+            .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), ASSET_BODY.to_vec());
+        }
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn download_and_verify_reuses_existing_cache_file() {
+        let e = env("dv_cache_hit");
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        let srv = peek_server(); // peek 仍会发生（扩展名推断），但下载不发生
+        let cached = e.cache_dir.join(cache_name("v1.0.0", ".zip"));
+        std::fs::write(&cached, ASSET_BODY).unwrap();
+
+        let plan = plan_for(&srv.url("/asset.zip"), "sha256", SHA256_ASSET);
+        let path = download_and_verify(
+            &ctx,
+            "demo",
+            &plan,
+            arch::current_os(),
+            arch::current_arch(),
+        )
+        .unwrap();
+        assert_eq!(path, cached);
+        assert_eq!(dl_call_count(&e), 0, "cache hit 不得触发下载");
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn download_and_verify_retries_once_after_mismatch() {
+        let e = env("dv_retry");
+        let cfg = e.cfg();
+        let ctx = http_ctx(&e, &cfg);
+        let srv = flaky_server(); // 先坏后好
+        let plan = plan_for(&srv.url("/asset.zip"), "sha256", SHA256_ASSET);
+        let path = download_and_verify(
+            &ctx,
+            "demo",
+            &plan,
+            arch::current_os(),
+            arch::current_arch(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), ASSET_BODY.to_vec());
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn download_and_verify_double_mismatch_errors_and_cleans_cache() {
+        let e = env("dv_double");
+        let cfg = e.cfg();
+        let ctx = http_ctx(&e, &cfg);
+        let srv = asset_server(BAD_BODY.to_vec()); // 持续坏
+        let plan = plan_for(&srv.url("/asset.zip"), "sha256", SHA256_ASSET);
+        let err = download_and_verify(
+            &ctx,
+            "demo",
+            &plan,
+            arch::current_os(),
+            arch::current_arch(),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("expected"), "msg: {msg}");
+        assert!(msg.contains(SHA256_ASSET), "msg: {msg}");
+        assert!(msg.contains("got"), "msg: {msg}");
+        // 缓存中不留坏文件，也不留 .parts_* 目录
+        assert!(!e.cache_dir.join(cache_name("v1.0.0", ".zip")).exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&e.cache_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".parts_"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn download_and_verify_rejects_unsupported_algorithm() {
+        let e = env("dv_algo_bad");
+        let cfg = e.cfg();
+        let ctx = http_ctx(&e, &cfg);
+        let srv = asset_server(ASSET_BODY.to_vec());
+        let plan = plan_for(&srv.url("/asset.zip"), "crc32", "deadbeef");
+        let err = download_and_verify(
+            &ctx,
+            "demo",
+            &plan,
+            arch::current_os(),
+            arch::current_arch(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported digest algorithm"),
+            "err: {err}"
+        );
+        assert!(!e.cache_dir.join(cache_name("v1.0.0", ".zip")).exists());
+        std::fs::remove_dir_all(&e.root).ok();
+    }
 }
