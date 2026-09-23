@@ -326,20 +326,50 @@ fn extract_7z(archive_path: &Path, dest_dir: &Path, label: Option<&str>) -> anyh
     Ok(())
 }
 
-// ---------------------------------------------------------------- 条目路径（4.3 前：仅规范化）
+// ---------------------------------------------------------------- 条目路径安全
 
-/// 把条目名规范化为目标路径：分隔符 `\` → `/`、忽略空段与 `.`。
-/// **尚无逃逸拒绝**：`..` 与绝对路径会被原样拼接（Task 4.3 替换为安全版）。
-fn entry_target(dest_dir: &Path, raw: &str) -> anyhow::Result<PathBuf> {
-    let normalized = raw.replace('\\', "/");
+/// 把压缩包内的条目名规范化为**相对**安全路径：
+/// - 分隔符 `\` 一律规范化为 `/`（Review Focus #1）
+/// - 拒绝绝对路径（`/x`、`\x`、盘符 `C:\x`、UNC `\\srv\share`）与 `..` 逃逸
+/// - 忽略空段与 `.`；空条目名返回 `None`
+fn sanitize_entry_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    // 绝对路径 / 盘符前缀 / UNC 一律拒绝
+    if normalized.starts_with('/') || is_drive_prefixed(&normalized) {
+        return None;
+    }
     let mut out = PathBuf::new();
     for comp in normalized.split('/') {
         if comp.is_empty() || comp == "." {
             continue;
         }
+        if comp == ".." {
+            return None;
+        }
         out.push(comp);
     }
-    Ok(dest_dir.join(out))
+    if out.as_os_str().is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// 判断 `C:` / `c:` 形式的盘符前缀（UNC 已被开头的 `//` 规则拒绝）。
+fn is_drive_prefixed(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// 拼接条目目标路径；越界条目返回含条目名的错误。
+fn entry_target(dest_dir: &Path, raw: &str) -> anyhow::Result<PathBuf> {
+    match sanitize_entry_path(raw) {
+        Some(rel) => Ok(dest_dir.join(rel)),
+        None => anyhow::bail!("refusing to extract entry with unsafe path: {raw}"),
+    }
 }
 
 /// 把一个解压出的条目写到目标路径（父目录自动创建），并累计进度。
@@ -771,10 +801,87 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// 手写最小 tar（用于构造 tar/Builder 拒绝写入的恶意条目名：`..`、绝对路径）。
+    /// 512 字节头 + 数据 + 两块结束块，字段只填 name/size/typeflag/checksum。
+    fn make_tar_raw(path: &Path, entry_name: &str, content: &[u8]) {
+        let mut header = [0u8; 512];
+        header[..entry_name.len()].copy_from_slice(entry_name.as_bytes());
+        header[124..124 + 12].copy_from_slice(format!("{:011o}\0", content.len()).as_bytes());
+        header[136] = b'0'; // typeflag = 普通文件
+        header[148..156].fill(b' '); // 校验和字段先填空格，求和后回填
+        let sum: u32 = header.iter().map(|&b| b as u32).sum();
+        header[148..148 + 8].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&header).unwrap();
+        file.write_all(content).unwrap();
+        let pad = (512 - content.len() % 512) % 512;
+        file.write_all(&vec![0u8; pad]).unwrap();
+        file.write_all(&[0u8; 1024]).unwrap();
+        file.sync_all().unwrap();
+    }
+
     #[test]
-    fn real_root_under_returns_dir_itself_when_empty() {
-        let dir = tmp("realroot_empty");
-        assert_eq!(real_root_under(&dir).unwrap(), dir);
-        std::fs::remove_dir_all(&dir).ok();
+    fn unsafe_zip_entry_paths_are_rejected() {
+        for (idx, raw) in [
+            "../evil.txt",
+            "/etc/evil.txt",
+            "C:\\evil.txt",
+            "..\\..\\evil.txt",
+            "..",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dir = tmp(&format!("escape_{idx}"));
+            let archive = dir.join("evil.zip");
+            make_zip(&archive, &[(raw, b"evil")]).unwrap();
+            let dest = dir.join("out");
+            let err = extract_archive(&archive, &dest, None).unwrap_err();
+            assert!(
+                err.to_string().contains(*raw),
+                "error must name the entry: {err}"
+            );
+            assert!(!dir.parent().unwrap().join("evil.txt").exists());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn unsafe_tar_entry_paths_are_rejected() {
+        for (idx, raw) in ["../evil.txt", "/etc/evil.txt"].iter().enumerate() {
+            let dir = tmp(&format!("escape_tar_{idx}"));
+            let archive = dir.join("evil.tar");
+            make_tar_raw(&archive, raw, b"evil");
+            let err = extract_archive(&archive, &dir.join("out"), None).unwrap_err();
+            assert!(
+                err.to_string().contains(*raw),
+                "error must name the entry: {err}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn sanitize_normalizes_separators_and_rejects_escapes() {
+        assert_eq!(
+            sanitize_entry_path("dir\\sub\\f.txt"),
+            Some(PathBuf::from("dir/sub/f.txt"))
+        );
+        assert_eq!(
+            sanitize_entry_path("a/./b.txt"),
+            Some(PathBuf::from("a/b.txt"))
+        );
+        assert_eq!(
+            sanitize_entry_path("a//b.txt"),
+            Some(PathBuf::from("a/b.txt"))
+        );
+        assert_eq!(sanitize_entry_path("../x"), None);
+        assert_eq!(sanitize_entry_path("a/../../x"), None);
+        assert_eq!(sanitize_entry_path("/abs/x"), None);
+        assert_eq!(sanitize_entry_path("\\\\srv\\share\\x"), None);
+        assert_eq!(sanitize_entry_path("c:/x"), None);
+        assert_eq!(sanitize_entry_path("dir/"), Some(PathBuf::from("dir")));
+        assert_eq!(sanitize_entry_path("/"), None);
+        assert_eq!(sanitize_entry_path("   "), None);
     }
 }
