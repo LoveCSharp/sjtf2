@@ -14,9 +14,11 @@ mod placement;
 mod progress;
 mod script;
 mod shims;
+mod test_support;
 mod util;
 
 fn main() {
     // Full command wiring arrives in Task 8.x; the skeleton only builds.
     println!("sjtf - skeleton (commands arrive in Task 8)");
 }
+
