@@ -360,6 +360,131 @@ fn hash_stream<D: sha2::Digest>(file: &mut std::fs::File, buf: &mut [u8]) -> Res
         .collect())
 }
 
+/// 卸载单个包（对齐 .NET Program.cs UninstallOneAsync，484-628 行）。
+/// 顺序：未装跳过 → before_uninstall 钩子 → type 严格校验 → 删 shim / 桌面快捷方式 →
+/// installer 走卸载程序 / portable 递归删目录 → after_uninstall 钩子 → 移除记录。
+pub fn uninstall_one(name: &str, ctx: &PipelineCtx<'_>) -> Result<()> {
+    let installed_path = ctx.installed_path();
+    let mut installed = installed::load(&installed_path)?;
+    let Some(info) = installed.get(name).cloned() else {
+        println!("{name}: not installed, skipping");
+        return Ok(());
+    };
+
+    let loaded = packages::load(ctx.data_dir, ctx.config, ctx.download)?;
+    let pkg = lookup_pkg(&loaded, name)?;
+    let install_rel = read_required_string(pkg, "pkg_install_relative_dir", name)?;
+    let install_full = ctx.install_root.join(&install_rel);
+    let os = arch::current_os();
+
+    // before_uninstall 钩子：删除前执行，给脚本机会关进程/备份数据；
+    // install_dir 仍指向尚未删除的真实目录。
+    run_hook(
+        ctx,
+        name,
+        pkg,
+        "before_uninstall",
+        "beforeUninstall",
+        &install_full,
+        false,
+    )?;
+
+    // type 从 installed.json 读取（严格模式：缺失直接报错并引导重装）
+    if info.pkg_type.is_empty() {
+        anyhow::bail!(
+            "{name}: installed.json has no recorded type (likely installed before type tracking was added). \
+             Run 'sjtf install {name}' to refresh the record, then retry."
+        );
+    }
+
+    shims::remove_shims(pkg, os, ctx.install_root)?;
+    shims::remove_desktop_shortcuts(pkg, os)?;
+
+    if info.pkg_type == "installer" {
+        // uninstall_program 只从 installed.json 读（不回落到 pkgs.json）；占位符已在
+        // fetch 脚本侧替换，params 这里兜底替换一次（对齐 .NET 591-593 行）。
+        if info.uninstall_program.is_empty() {
+            anyhow::bail!(
+                "{name}: installed.json has no recorded uninstall_program \
+                 (likely installed before uninstall fields were persisted). \
+                 Run 'sjtf install {name}' to refresh the record, then retry."
+            );
+        }
+        let params = util::replace_placeholders(
+            &info.uninstall_params,
+            &install_full.to_string_lossy(),
+            &ctx.install_root.to_string_lossy(),
+        );
+        let program = &info.uninstall_program;
+        if Path::new(program).is_file() {
+            println!("{name}: running uninstaller {program} {params}");
+            let status = std::process::Command::new(program)
+                .args(split_command_line(&params))
+                .status()
+                .with_context(|| format!("{name}: failed to start uninstaller {program}"))?;
+            match status.code() {
+                Some(0) => {}
+                Some(code) => eprintln!("{name}: uninstaller exited with code {code}"),
+                None => eprintln!("{name}: uninstaller was terminated by signal"),
+            }
+        } else {
+            eprintln!("{name}: uninstaller not found at {program}");
+        }
+    } else if install_full.is_dir() {
+        // portable 型：递归删除安装目录（对齐 .NET Directory.Delete(recursive: true)）
+        println!("{name}: removing {}", install_full.display());
+        std::fs::remove_dir_all(&install_full)
+            .with_context(|| format!("{name}: failed to remove {}", install_full.display()))?;
+    }
+
+    run_hook(
+        ctx,
+        name,
+        pkg,
+        "after_uninstall",
+        "afterUninstall",
+        &install_full,
+        false,
+    )?;
+
+    installed.remove(name);
+    installed::save(&installed_path, &installed)?;
+    println!("{name}: uninstalled");
+    Ok(())
+}
+
+/// 把命令行字符串切成参数数组（尊重双引号）；与 placement.rs 的同名私有助手重复，
+/// 因为本 crate 是 bin-only，无法跨模块共享私有函数（design.md D10）。卸载器/安装器
+/// 参数常带引号路径，这里必须保留引号语义。
+fn split_command_line(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    args.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
 // ---- Task 8.1 接线桩（8.4/8.7 替换；main.rs 的 run 引用它们）----
 
 pub fn cmd_packages_list(_ctx: &PipelineCtx<'_>) -> anyhow::Result<i32> {
@@ -1081,6 +1206,239 @@ mod tests {
             "err: {err}"
         );
         assert!(!e.cache_dir.join(cache_name("v1.0.0", ".zip")).exists());
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    // ---------- Task 8.5: uninstall_one ----------
+
+    /// 写一个假卸载程序：把收到的参数写到 marker 文件并退出 0。
+    fn write_fake_uninstaller(dir: &Path, marker: &Path) -> PathBuf {
+        let marker = fwd(marker);
+        #[cfg(windows)]
+        let path = {
+            let p = dir.join("unins.bat");
+            std::fs::write(
+                &p,
+                format!("@echo off\r\necho %*>\"{marker}\"\r\nexit /b 0\r\n"),
+            )
+            .unwrap();
+            p
+        };
+        #[cfg(unix)]
+        let path = {
+            let p = dir.join("unins.sh");
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{marker}'\nexit 0\n"),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        path
+    }
+
+    fn installed_record(version: &str, pkg_type: &str) -> InstalledInfo {
+        InstalledInfo {
+            version: version.to_string(),
+            pkg_type: pkg_type.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn uninstall_installer_runs_program_with_placeholder_substitution() {
+        let e = env("un_installer");
+        e.write_pkgs(PKGS);
+        let marker = e.root.join("unins-args.txt");
+        let program = write_fake_uninstaller(&e.root, &marker);
+        let mut map = BTreeMap::new();
+        map.insert(
+            "demo".to_string(),
+            InstalledInfo {
+                version: "v1.0.0".to_string(),
+                pkg_type: "installer".to_string(),
+                uninstall_program: fwd(&program),
+                // 带引号：参数值含空格也不会被切断（split_command_line 尊重引号）
+                uninstall_params: format!(
+                    "\"/S\" \"/D={{PKG_INSTALL_DIR}}\" \"/R={{INSTALL_DIR}}\""
+                ),
+            },
+        );
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        uninstall_one("demo", &ctx).unwrap();
+
+        let args = std::fs::read_to_string(&marker).unwrap();
+        let install_full = e.install_root.join("demos/demo");
+        assert!(
+            args.contains(&install_full.to_string_lossy().to_string()),
+            "args: {args}"
+        );
+        assert!(
+            args.contains(&e.install_root.to_string_lossy().to_string()),
+            "args: {args}"
+        );
+        assert!(
+            !installed::load(&e.installed_path())
+                .unwrap()
+                .contains_key("demo")
+        );
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn uninstall_portable_removes_directory_and_record() {
+        let e = env("un_portable");
+        e.write_pkgs(PKGS);
+        let install_full = e.install_root.join("demos/demo");
+        std::fs::create_dir_all(&install_full).unwrap();
+        std::fs::write(install_full.join("demo.exe"), b"bin").unwrap();
+        let mut map = BTreeMap::new();
+        map.insert(
+            "demo".to_string(),
+            installed_record("v1.0.0", "portable-compressed-archive"),
+        );
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        uninstall_one("demo", &ctx).unwrap();
+
+        assert!(!install_full.exists(), "portable 目录应被递归删除");
+        assert!(
+            !installed::load(&e.installed_path())
+                .unwrap()
+                .contains_key("demo")
+        );
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn uninstall_missing_type_errors_with_reinstall_guidance() {
+        let e = env("un_no_type");
+        e.write_pkgs(PKGS);
+        let mut map = BTreeMap::new();
+        map.insert("demo".to_string(), installed_record("v1.0.0", "")); // type 空串
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        let err = uninstall_one("demo", &ctx).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no recorded type"), "msg: {msg}");
+        assert!(msg.contains("sjtf install demo"), "msg: {msg}");
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn uninstall_installer_without_program_errors_with_reinstall_guidance() {
+        let e = env("un_no_program");
+        e.write_pkgs(PKGS);
+        let mut map = BTreeMap::new();
+        map.insert("demo".to_string(), installed_record("v1.0.0", "installer"));
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        let err = uninstall_one("demo", &ctx).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no recorded uninstall_program"), "msg: {msg}");
+        assert!(msg.contains("sjtf install demo"), "msg: {msg}");
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn uninstall_not_installed_is_ok_and_does_nothing() {
+        let e = env("un_not_installed");
+        e.write_pkgs(PKGS);
+        installed::save(&e.installed_path(), &BTreeMap::new()).unwrap();
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        uninstall_one("demo", &ctx).unwrap();
+        assert!(installed::load(&e.installed_path()).unwrap().is_empty());
+        assert!(!e.install_root.join("demos/demo").exists());
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn uninstall_removes_legacy_top_level_symlinks() {
+        let e = env("un_legacy_symlinks");
+        e.write_pkgs(
+            r#"{"demo": {"description":"d","repo":"d/d","pkg_install_relative_dir":"demos/demo","fetch_source":"test","symlinks":{"legacy/fnm.exe":"demos/demo/fnm.exe"}}}"#,
+        );
+        let install_full = e.install_root.join("demos/demo");
+        std::fs::create_dir_all(&install_full).unwrap();
+        std::fs::write(install_full.join("fnm.exe"), b"bin").unwrap();
+        // 历史顶层 `symlinks` 键创建的 shim 文件
+        let shim = e.install_root.join("shims/legacy/fnm.exe");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(&shim, b"link").unwrap();
+        let mut map = BTreeMap::new();
+        map.insert(
+            "demo".to_string(),
+            installed_record("v1.0.0", "portable-executable"),
+        );
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        uninstall_one("demo", &ctx).unwrap();
+
+        assert!(!shim.exists(), "历史 symlinks 键创建的 shim 应被清理");
+        assert!(!install_full.exists());
+        std::fs::remove_dir_all(&e.root).ok();
+    }
+
+    #[test]
+    fn uninstall_hooks_run_before_and_after_directory_removal() {
+        let e = env("un_hooks");
+        e.write_pkgs(PKGS);
+        let install_full = e.install_root.join("demos/demo");
+        std::fs::create_dir_all(&install_full).unwrap();
+        std::fs::write(install_full.join("demo.exe"), b"bin").unwrap();
+        let before_marker = fwd(&e.root.join("before.state"));
+        let after_marker = fwd(&e.root.join("after.state"));
+        e.write_hook(
+            "demo",
+            "before_uninstall",
+            "beforeUninstall",
+            &format!(
+                "    if file_exists(install_dir + \"/demo.exe\") {{ write_file(\"{before_marker}\", \"dir-exists\"); }} else {{ write_file(\"{before_marker}\", \"dir-gone\"); }}"
+            ),
+        );
+        e.write_hook(
+            "demo",
+            "after_uninstall",
+            "afterUninstall",
+            &format!(
+                "    if file_exists(install_dir + \"/demo.exe\") {{ write_file(\"{after_marker}\", \"dir-exists\"); }} else {{ write_file(\"{after_marker}\", \"dir-gone\"); }}"
+            ),
+        );
+        let mut map = BTreeMap::new();
+        map.insert(
+            "demo".to_string(),
+            installed_record("v1.0.0", "portable-executable"),
+        );
+        e.set_installed(&map);
+
+        let cfg = e.cfg();
+        let ctx = stub_ctx(&e, &cfg);
+        uninstall_one("demo", &ctx).unwrap();
+
+        // before_uninstall 在删除前执行（install_dir 仍指向真实目录）；after_uninstall 在删除后
+        assert_eq!(
+            std::fs::read_to_string(e.root.join("before.state")).unwrap(),
+            "dir-exists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(e.root.join("after.state")).unwrap(),
+            "dir-gone"
+        );
         std::fs::remove_dir_all(&e.root).ok();
     }
 }
