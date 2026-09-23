@@ -611,4 +611,53 @@ mod tests {
         let f: crate::packages::DownloadFn = download_chunked;
         let _ = f;
     }
+
+    #[test]
+    fn one_chunk_failing_midway_still_cleans_everything() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let body = two_mb_body();
+        let calls = AtomicUsize::new(0);
+        let srv = FakeServer::spawn(move |req: &Request| {
+            if req.method == "HEAD" {
+                return Response {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Length".to_string(), body.len().to_string()),
+                        ("Accept-Ranges".to_string(), "bytes".to_string()),
+                    ],
+                    body: Vec::new(),
+                };
+            }
+            if let Some(range) = req.headers.get("range") {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    // 第二个 Range 请求：连接直接 500
+                    return Response { status: 500, headers: vec![], body: b"boom".to_vec() };
+                }
+                let spec = range.strip_prefix("bytes=").unwrap_or("");
+                let (a, b) = spec.split_once('-').unwrap_or(("0", "0"));
+                let a: usize = a.parse().unwrap_or(0);
+                let b: usize = b.parse().unwrap_or(body.len() - 1);
+                let slice = body[a..=b.min(body.len() - 1)].to_vec();
+                return Response {
+                    status: 206,
+                    headers: vec![("Content-Length".to_string(), slice.len().to_string())],
+                    body: slice,
+                };
+            }
+            Response { status: 200, headers: vec![], body: body.clone() }
+        });
+        let dest = tmp_dest("chunked_partial_fail");
+        let err = download_chunked(&srv.url("/big.bin"), &dest, None, 2, 2, 1).unwrap_err();
+        assert!(err.to_string().contains("range request failed"), "err: {err}");
+        assert!(!dest.exists());
+        let parent = dest.parent().unwrap();
+        assert!(
+            !std::fs::read_dir(parent).unwrap().filter_map(|e| e.ok()).any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .contains(".parts_")),
+            "parts must be cleaned even when one chunk failed"
+        );
+    }
 }
