@@ -310,4 +310,33 @@ user_agent = "Custom/1.0"
             assert!(dir.ends_with("/dev"), "expected home/dev, got {dir}");
         }
     }
+
+    #[test]
+    fn legacy_aria2_config_is_tolerated_and_ignored() {
+        let dir = tmp_dir("legacy");
+        let path = write_cfg(
+            &dir,
+            r#"
+[general]
+install_dir = "/opt/x"
+
+[download]
+aria2_enable = true
+max_connection_per_server = 6
+split = 3
+min_split_size = 1
+
+[aria2]
+windows_x86_64 = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip"
+"#,
+        );
+
+        let cfg = load_from_file(&path).expect("legacy config must parse");
+        assert_eq!(cfg.max_connection_per_server(), 6);
+        assert_eq!(cfg.split(), 3);
+        assert_eq!(cfg.min_split_size(), 1);
+        assert_eq!(cfg.install_dir().unwrap(), "/opt/x");
+        // 未知键静默忽略：没有任何 aria2 相关访问器存在（编译期即无 API）
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
