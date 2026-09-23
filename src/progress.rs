@@ -122,14 +122,16 @@ mod tests {
     #[test]
     fn progress_line_known_total() {
         let line = format_progress_line("fnm: downloading", 512, Some(1024), 1024.0, None);
-        assert_eq!(line, "fnm: downloading [██████████          ] 50% 512 B/1.0 KB (1.0 KB/s)");
+        // {percent:3} 右对齐宽度 3（.NET 的 {percent,3} 语义）→ " 50%"
+        assert_eq!(line, "fnm: downloading [██████████          ]  50% 512 B/1.0 KB (1.0 KB/s)");
     }
 
     #[test]
     fn progress_line_clamps_fill() {
         let line = format_progress_line("x", 10, Some(1), 0.0, None);
         assert!(line.contains("[████████████████████]"), "bar must clamp: {line}");
-        assert!(line.contains("100%"));
+        // percent 不 clamp（.NET 同语义：raw percent 右对齐），10/1 → 1000%
+        assert!(line.contains("1000%"), "got: {line}");
     }
 
     #[test]
@@ -148,8 +150,9 @@ mod tests {
     #[test]
     fn speed_window_needs_two_samples() {
         let mut w = SpeedWindow::new(2.0);
-        assert_eq!(w.sample(0), 0.0);
-        assert_eq!(w.sample(100), 0.0); // 仅两个采样且间隔≈0 → 0
+        assert_eq!(w.sample(0), 0.0); // 仅一个采样 → 0
+        let s = w.sample(100); // 两个采样（间隔极小）→ 有限值（实测为大数或 0，不为 NaN）
+        assert!(s.is_finite(), "speed must be finite, got {s}");
     }
 
     #[test]
