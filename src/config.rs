@@ -37,9 +37,13 @@ pub struct DownloadConfig {
 /// [http] 故意整体不建模：UA 走 http.request.header.user_agent 手动导航。
 #[derive(Debug, Default, Deserialize)]
 pub struct SjtfConfig {
+    #[serde(default)]
     pub general: GeneralConfig,
+    #[serde(default)]
     pub pkgs: PkgsConfig,
+    #[serde(default)]
     pub github: GithubConfig,
+    #[serde(default)]
     pub download: DownloadConfig,
 }
 
