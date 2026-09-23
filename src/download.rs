@@ -399,6 +399,137 @@ fn current_ua() -> String {
     crate::config::load_user_agent(&cfg_path)
 }
 
+/// 复合 tar 压缩扩展名集合（对齐 .NET InstallHelpers.ExtractExtensionFromFilename）。
+const TAR_COMPRESSION_EXTS: &[&str] = &[
+    ".gz", ".bz2", ".xz", ".zst", ".lz", ".lzma", ".br", ".z", ".lzo", ".lrz", ".sz", ".lz4",
+];
+
+/// 从文件名提取扩展名（含点）；识别 `.tar.*` 复合扩展名。
+/// 剥掉 query/fragment；dot 在首位或末尾 → 无扩展名。
+pub fn extract_extension_from_filename(filename: &str) -> String {
+    let name = filename
+        .split_once('?')
+        .map(|(a, _)| a)
+        .unwrap_or(filename);
+    let name = name.split_once('#').map(|(a, _)| a).unwrap_or(name);
+    let Some(dot) = name.rfind('.') else {
+        return String::new();
+    };
+    if dot == 0 || dot >= name.len() - 1 {
+        return String::new();
+    }
+    let ext = &name[dot..];
+    let lower = ext.to_ascii_lowercase();
+    if TAR_COMPRESSION_EXTS.contains(&lower.as_str()) && dot >= 4 {
+        let prefix = &name[dot - 4..dot];
+        if prefix.eq_ignore_ascii_case(".tar") {
+            return name[dot - 4..].to_string();
+        }
+    }
+    ext.to_string()
+}
+
+/// 从 URL 末段提取扩展名。
+pub fn extract_extension_from_url(url: &str) -> String {
+    let clean = url.split(['?', '#']).next().unwrap_or("");
+    let Some(last) = clean.rsplit('/').next() else {
+        return String::new();
+    };
+    if last.is_empty() {
+        return String::new();
+    }
+    extract_extension_from_filename(last)
+}
+
+/// RFC 5987 percent 解码（UTF-8 字节序列）。
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(hex) = hex {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 从 Content-Disposition 提取建议文件名：`filename*`（RFC 5987）优先，
+/// 其次 `filename`；只返回 basename（拒绝 `..`/绝对路径/子目录）。
+pub fn filename_from_content_disposition(value: &str) -> Option<String> {
+    let mut plain: Option<String> = None;
+    for part in value.split(';') {
+        let part = part.trim();
+        if let Some(rest) = strip_prefix_ci(part, "filename*=") {
+            // charset'lang'percent-value
+            let value_part = rest.rsplit("''").next().unwrap_or(rest);
+            let decoded = percent_decode(value_part);
+            return basename_or_none(&decoded);
+        }
+        if let Some(rest) = strip_prefix_ci(part, "filename=") {
+            plain = Some(rest.trim_matches('"').to_string());
+        }
+    }
+    plain.as_deref().and_then(basename_or_none)
+}
+
+fn basename_or_none(name: &str) -> Option<String> {
+    // 同时按 / 与 \ 切分（Windows authored CD 可能带反斜杠）
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    if base.is_empty() || base == "." || base == ".." {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// GET（不读体）探测 Content-Disposition 建议文件名；失败或无 → None。
+pub fn peek_filename(url: &str, ua: &str) -> Option<String> {
+    let client = client(ua, Some(std::time::Duration::from_secs(15))).ok()?;
+    let resp = client.get(url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let cd = resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())?;
+    filename_from_content_disposition(cd)
+}
+
+/// 解析最终扩展名：建议名优先（无扩展名则回落 URL）；都无 → 空串。
+pub fn resolve_extension(suggested: Option<&str>, url: &str) -> String {
+    if let Some(name) = suggested {
+        let ext = extract_extension_from_filename(name);
+        if !ext.is_empty() {
+            return ext;
+        }
+    }
+    extract_extension_from_url(url)
+}
+
+/// 缓存文件名：`{name}-{os}-{arch}-{version}{ext}`。
+pub fn cache_file_name(name: &str, os: &str, arch: &str, version: &str, ext: &str) -> String {
+    format!("{name}-{os}-{arch}-{version}{ext}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +793,107 @@ mod tests {
                 .to_string_lossy()
                 .contains(".parts_")),
             "parts must be cleaned even when one chunk failed"
+        );
+    }
+
+    #[test]
+    fn extension_recognizes_compound_tar() {
+        assert_eq!(extract_extension_from_filename("a.tar.gz"), ".tar.gz");
+        assert_eq!(extract_extension_from_filename("a.TAR.GZ"), ".TAR.GZ"); // 识别大小写不敏感，返回原始切片（对齐 .NET）
+        assert_eq!(extract_extension_from_filename("a.tgz"), ".tgz");
+        assert_eq!(extract_extension_from_filename("a.tar.zst"), ".tar.zst");
+        assert_eq!(extract_extension_from_filename("a.tar.bz2"), ".tar.bz2");
+        assert_eq!(extract_extension_from_filename("a.zip"), ".zip");
+        assert_eq!(extract_extension_from_filename("noext"), "");
+        assert_eq!(extract_extension_from_filename("trailing."), "");
+        assert_eq!(extract_extension_from_filename(".zip"), ""); // dot<=0 → 无扩展名（对齐 .NET）
+    }
+
+    #[test]
+    fn extension_from_url_strips_query_and_fragment() {
+        assert_eq!(extract_extension_from_url("https://x/y/a.zip"), ".zip");
+        assert_eq!(
+            extract_extension_from_url("https://x/y/a.tar.gz?token=1#frag"),
+            ".tar.gz"
+        );
+        assert_eq!(extract_extension_from_url("https://x/y/"), "");
+        assert_eq!(extract_extension_from_url("https://x/y"), "");
+    }
+
+    #[test]
+    fn content_disposition_filename_star_wins_and_is_decoded() {
+        let cd = "attachment; filename=\"fallback.zip\"; filename*=UTF-8''tool%2Darchive%2Ezip";
+        assert_eq!(
+            filename_from_content_disposition(cd).as_deref(),
+            Some("tool-archive.zip")
+        );
+    }
+
+    #[test]
+    fn content_disposition_plain_filename() {
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename=\"tool.zip\"").as_deref(),
+            Some("tool.zip")
+        );
+        assert_eq!(filename_from_content_disposition("attachment"), None);
+        assert_eq!(filename_from_content_disposition("attachment; filename=\"\""), None);
+    }
+
+    #[test]
+    fn content_disposition_rejects_path_traversal() {
+        // Review Focus #2：只取 basename
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename=\"../../evil.exe\"").as_deref(),
+            Some("evil.exe")
+        );
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename=\"/etc/passwd\"").as_deref(),
+            Some("passwd")
+        );
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename=\"dir/sub/tool.zip\"").as_deref(),
+            Some("tool.zip")
+        );
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename=\"dir\\sub\\tool.zip\"").as_deref(),
+            Some("tool.zip")
+        );
+        assert_eq!(filename_from_content_disposition("attachment; filename=\"..\""), None);
+    }
+
+    #[test]
+    fn peek_filename_reads_content_disposition_via_get() {
+        let srv = FakeServer::spawn(|req: &Request| {
+            assert_eq!(req.method, "GET");
+            Response {
+                status: 200,
+                headers: vec![(
+                    "Content-Disposition".to_string(),
+                    "attachment; filename=\"peeked.zip\"".to_string(),
+                )],
+                body: b"data".to_vec(),
+            }
+        });
+        assert_eq!(peek_filename(&srv.url("/f"), &ua()).as_deref(), Some("peeked.zip"));
+    }
+
+    #[test]
+    fn resolve_extension_prefers_suggested_then_url() {
+        assert_eq!(resolve_extension(Some("a.tar.gz"), "https://x/b.zip"), ".tar.gz");
+        assert_eq!(resolve_extension(None, "https://x/b.zip"), ".zip");
+        assert_eq!(resolve_extension(Some("noext"), "https://x/b.zip"), ".zip"); // 建议名无扩展名 → 回落 URL
+        assert_eq!(resolve_extension(None, "https://x/b"), "");
+    }
+
+    #[test]
+    fn cache_file_name_shape() {
+        assert_eq!(
+            cache_file_name("fnm", "windows", "x86_64", "v1.2.3", ".zip"),
+            "fnm-windows-x86_64-v1.2.3.zip"
+        );
+        assert_eq!(
+            cache_file_name("fnm", "windows", "x86_64", "v1.2.3", ""),
+            "fnm-windows-x86_64-v1.2.3"
         );
     }
 }
