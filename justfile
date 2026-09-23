@@ -22,3 +22,9 @@ cross-linux:
 
 cross-mac:
     cargo build --release --target aarch64-apple-darwin
+
+# 开发期运行：build 后把 scripts/ 与 data/ 拷到 target/debug/
+dev:
+    cargo build
+    robocopy scripts target\debug\scripts /E >nul 2>&1 || exit 0
+    xcopy /E /I /Y data target\debug\data >nul 2>&1 || exit 0
