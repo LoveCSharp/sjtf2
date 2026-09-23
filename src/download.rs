@@ -188,6 +188,217 @@ pub fn actual_connections(file_size: u64, max_conn: i64, split: i64, min_split_m
     if conns < 2 { None } else { Some(conns) }
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// 下载编排入口：探测 → 判定分块/单流 → 分块并发 + 合并（清理 parts）。
+/// 签名与 packages::DownloadFn 一致（UA 自助读取）。
+pub fn download_chunked(
+    url: &str,
+    dest: &Path,
+    label: Option<&str>,
+    max_conn: i64,
+    split: i64,
+    min_split_mb: i64,
+) -> anyhow::Result<()> {
+    let ua = current_ua();
+
+    let Some(p) = probe(url, &ua) else {
+        return download_single_stream(url, dest, label, &ua, None);
+    };
+    let Some(size) = p.total_size else {
+        return download_single_stream(url, dest, label, &ua, None);
+    };
+    if !p.accept_ranges {
+        return download_single_stream(url, dest, label, &ua, Some(size));
+    }
+    let Some(conns) = actual_connections(size, max_conn, split, min_split_mb) else {
+        return download_single_stream(url, dest, label, &ua, Some(size));
+    };
+    let chunks = plan_chunks(size, conns);
+    let label = label.unwrap_or("downloading");
+
+    // parts 目录：{dest文件名}.parts_{毫秒}
+    let parts_dir = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(
+            "{}.parts_{}",
+            dest.file_name().unwrap_or_default().to_string_lossy(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+    std::fs::create_dir_all(&parts_dir)?;
+
+    let result = run_and_merge(url, &parts_dir, &chunks, &ua, label, dest);
+    match result {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(&parts_dir);
+            Ok(())
+        }
+        Err(e) => {
+            cleanup_on_failure(dest);
+            let _ = std::fs::remove_dir_all(&parts_dir);
+            Err(e)
+        }
+    }
+}
+
+struct Shared {
+    downloaded: AtomicU64,
+    completed: AtomicUsize,
+    failed: AtomicBool,
+    error: std::sync::Mutex<Option<anyhow::Error>>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            downloaded: AtomicU64::new(0),
+            completed: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            error: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+fn run_and_merge(
+    url: &str,
+    parts_dir: &Path,
+    chunks: &[Chunk],
+    ua: &str,
+    label: &str,
+    dest: &Path,
+) -> anyhow::Result<()> {
+    let shared = Shared::new();
+    let client = client(ua, None)?;
+    let total: u64 = chunks.iter().map(|c| c.len).sum();
+    let n = chunks.len();
+
+    std::thread::scope(|s| {
+        // 进度渲染线程
+        s.spawn(|| {
+            let mut renderer = ProgressRenderer::new();
+            let mut window = SpeedWindow::new(2.0);
+            let mut last = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let d = shared.downloaded.load(Ordering::Relaxed);
+                let c = shared.completed.load(Ordering::Relaxed);
+                let now = std::time::Instant::now();
+                if now.duration_since(last).as_millis() >= 100 {
+                    last = now;
+                    let speed = window.sample(d);
+                    renderer.write_line(&format_progress_line(
+                        label,
+                        d,
+                        Some(total),
+                        speed,
+                        Some((c, n)),
+                    ));
+                }
+                if shared.failed.load(Ordering::Relaxed) || c >= n {
+                    break;
+                }
+            }
+            let d = shared.downloaded.load(Ordering::Relaxed);
+            let speed = window.sample(d);
+            renderer.write_line(&format_progress_line(label, d, Some(total), speed, Some((n, n))));
+            renderer.end_line();
+        });
+
+        // 分块下载线程
+        for (i, chunk) in chunks.iter().enumerate() {
+            let shared = &shared;
+            let client = client.clone();
+            let parts_dir = parts_dir.to_path_buf();
+            s.spawn(move || {
+                if shared.failed.load(Ordering::Relaxed) {
+                    return;
+                }
+                let part = parts_dir.join(format!("chunk_{i:04}"));
+                match download_chunk_to_file(&client, url, chunk, &part, &shared) {
+                    Ok(()) => {
+                        shared.completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        shared.failed.store(true, Ordering::Relaxed);
+                        *shared.error.lock().unwrap() = Some(e);
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(e) = shared.error.into_inner().unwrap() {
+        return Err(e);
+    }
+
+    // 按序合并 parts → dest
+    let mut out = std::fs::File::create(dest)?;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let part = parts_dir.join(format!("chunk_{i:04}"));
+        let mut f = std::fs::File::open(&part)
+            .map_err(|e| anyhow::anyhow!("missing chunk part {}: {e}", part.display()))?;
+        let copied = std::io::copy(&mut f, &mut out)?;
+        if copied != chunk.len {
+            anyhow::bail!(
+                "chunk {} part size mismatch: expected {} bytes, got {copied}",
+                i,
+                chunk.len
+            );
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn download_chunk_to_file(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    chunk: &Chunk,
+    part: &Path,
+    shared: &Shared,
+) -> anyhow::Result<()> {
+    let range = format!("bytes={}-{}", chunk.offset, chunk.offset + chunk.len - 1);
+    let mut resp = client
+        .get(url)
+        .header(reqwest::header::RANGE, range)
+        .send()?;
+    let status = resp.status();
+    if !status.is_success() {
+        anyhow::bail!("range request failed: http {status}");
+    }
+    // 服务端返回长度必须与请求一致（读 header，见 Task 3.2 ruling）
+    let returned = parse_content_length_header(&resp).unwrap_or(chunk.len);
+    if returned != chunk.len {
+        anyhow::bail!(
+            "chunk at offset {}: expected {} bytes, server returned {returned}",
+            chunk.offset,
+            chunk.len
+        );
+    }
+    let mut file = std::fs::File::create(part)?;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = resp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        shared.downloaded.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    file.flush()?;
+    Ok(())
+}
+
+/// UA 自助读取（data/config.toml）。签名无 UA 参数是 packages::DownloadFn 契约决定的。
+fn current_ua() -> String {
+    let cfg_path = crate::paths::data_dir().join("config.toml");
+    crate::config::load_user_agent(&cfg_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +492,123 @@ mod tests {
         assert_eq!(actual_connections(10 * 1024 * 1024, 8, 8, 1), Some(8));
         // 4MB 文件、min_split 1MB、请求 8 连接 → 4
         assert_eq!(actual_connections(4 * 1024 * 1024, 8, 8, 1), Some(4));
+    }
+
+    fn fake_range_server(body: Vec<u8>, ranges: bool) -> FakeServer {
+        FakeServer::spawn(move |req: &Request| {
+            if req.method == "HEAD" {
+                let mut headers = vec![("Content-Length".to_string(), body.len().to_string())];
+                if ranges {
+                    headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
+                }
+                return Response { status: 200, headers, body: Vec::new() };
+            }
+            if let Some(range) = req.headers.get("range") {
+                // "bytes=a-b"
+                let spec = range.strip_prefix("bytes=").unwrap_or("");
+                let (a, b) = spec.split_once('-').unwrap_or(("0", "0"));
+                let a: usize = a.parse().unwrap_or(0);
+                let b: usize = b.parse().unwrap_or(body.len() - 1);
+                let b = b.min(body.len() - 1);
+                let slice = body[a..=b].to_vec();
+                return Response {
+                    status: 206,
+                    headers: vec![
+                        ("Content-Length".to_string(), slice.len().to_string()),
+                        ("Content-Range".to_string(), format!("bytes {a}-{b}/{}", body.len())),
+                    ],
+                    body: slice,
+                };
+            }
+            Response {
+                status: 200,
+                headers: vec![("Content-Length".to_string(), body.len().to_string())],
+                body: body.clone(),
+            }
+        })
+    }
+
+    fn two_mb_body() -> Vec<u8> {
+        (0..2 * 1024 * 1024 + 100).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn chunked_download_merges_parts_and_cleans_up() {
+        let body = two_mb_body();
+        let srv = fake_range_server(body.clone(), true);
+        let dest = tmp_dest("chunked");
+        download_chunked(&srv.url("/big.bin"), &dest, Some("x"), 2, 2, 1).unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        // parts 目录已清理
+        let parent = dest.parent().unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".parts_"))
+            .collect();
+        assert!(leftovers.is_empty(), "parts dirs left: {leftovers:?}");
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn chunked_falls_back_when_server_denies_ranges() {
+        let body = two_mb_body();
+        let srv = fake_range_server(body.clone(), false);
+        let dest = tmp_dest("chunked_norange");
+        download_chunked(&srv.url("/big.bin"), &dest, None, 2, 2, 1).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn chunked_partial_content_length_mismatch_fails_and_cleans() {
+        // server 对 Range 请求声明错误的 Content-Length（声明 1000 实际 10）
+        let body = two_mb_body();
+        let srv = FakeServer::spawn(move |req: &Request| {
+            if req.method == "HEAD" {
+                return Response {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Length".to_string(), body.len().to_string()),
+                        ("Accept-Ranges".to_string(), "bytes".to_string()),
+                    ],
+                    body: Vec::new(),
+                };
+            }
+            if let Some(range) = req.headers.get("range") {
+                let spec = range.strip_prefix("bytes=").unwrap_or("");
+                let (a, _b) = spec.split_once('-').unwrap_or(("0", "0"));
+                let a: usize = a.parse().unwrap_or(0);
+                let slice = body[a..(a + 10).min(body.len())].to_vec();
+                return Response {
+                    status: 206,
+                    // 谎报长度：声明 1000
+                    headers: vec![("Content-Length".to_string(), "1000".to_string())],
+                    body: slice,
+                };
+            }
+            Response { status: 200, headers: vec![], body: body.clone() }
+        });
+        let dest = tmp_dest("chunked_badlen");
+        let err = download_chunked(&srv.url("/big.bin"), &dest, None, 2, 2, 1).unwrap_err();
+        assert!(err.to_string().contains("expected"), "err: {err}");
+        assert!(!dest.exists(), "dest must be cleaned on failure");
+        let parent = dest.parent().unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".parts_"))
+            .collect();
+        assert!(leftovers.is_empty(), "parts dirs left: {leftovers:?}");
+    }
+
+    #[test]
+    fn download_chunked_matches_packages_download_fn_signature() {
+        // 编译期契约：main（Task 8.1）将按此类型注入
+        let f: crate::packages::DownloadFn = download_chunked;
+        let _ = f;
     }
 }
