@@ -409,7 +409,11 @@ mod tests {
     }
 
     fn tmp_dest(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("sjtf_dl_{tag}_{}.bin", std::process::id()));
+        // 每测试独立子目录：parts 目录断言只扫描自己的目录（并行测试防串扰）
+        let dir = std::env::temp_dir().join(format!("sjtf_dl_{tag}_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("file.bin");
         let _ = std::fs::remove_file(&p);
         p
     }
