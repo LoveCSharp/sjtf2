@@ -444,6 +444,79 @@ const FOLDERID_DESKTOP: Guid = Guid {
     data4: [0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41],
 };
 
+/// 卸载期删除包的 shim：`shim[os].symlink` 与 `shim[os].shell_script` 声明的每个键，
+/// 以及历史遗留的包级顶层 `symlinks` 键。路径规则与创建期一致（`{install_root}/shims/{键}`）。
+/// 文件不存在时静默跳过。
+///
+/// 与 .NET 的一处有意差异：.NET 是 `if (pkg["shim"]) {...} else if (pkg["symlinks"]) {...}`，
+/// `shim` 存在时完全不看 legacy 键；这里同时清理两段（取并集）。多删的只会是陈旧的 shim 文件，
+/// 不碰安装目录，且能覆盖"同一个包定义同时带两种键"的情形。
+pub fn remove_shims(pkg: &Value, os: &str, install_root: &Path) -> anyhow::Result<()> {
+    let root = shims_root(install_root);
+    if let Some(shim) = pkg.get("shim").and_then(Value::as_object)
+        && let Some(os_obj) = shim.get(os).and_then(Value::as_object)
+    {
+        remove_named_files(&root, os_obj.get("symlink"))?;
+        remove_named_files(&root, os_obj.get("shell_script"))?;
+    }
+    remove_named_files(&root, pkg.get("symlinks"))?;
+    Ok(())
+}
+
+/// 删除包在 Desktop 下生成的 `.lnk`（仅 Windows，其他平台 no-op；失败只 warning）。
+pub fn remove_desktop_shortcuts(pkg: &Value, os: &str) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let Some(shim) = pkg.get("shim").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        let Some(os_obj) = shim.get(os).and_then(Value::as_object) else {
+            return Ok(());
+        };
+        let Some(ds_obj) = os_obj.get("desktop_shortcut").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        let Some(desktop) = desktop_dir() else {
+            return Ok(());
+        };
+        remove_desktop_shortcuts_in(ds_obj, &desktop);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pkg, os);
+    }
+    Ok(())
+}
+
+/// 删除 `{shims_root}/{键}`（键支持子目录）。键为空 → 跳过；节点缺失/非对象 → 跳过；
+/// 目标文件不存在 → 静默跳过。
+fn remove_named_files(shims_root: &Path, node: Option<&Value>) -> anyhow::Result<()> {
+    let Some(obj) = node.and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for name in obj.keys() {
+        if name.is_empty() {
+            continue;
+        }
+        remove_shim_file(&shims_root.join(name))?;
+    }
+    Ok(())
+}
+
+/// 删除一个 shim 文件（符号链接本身或普通文件）。用 `symlink_metadata` 判断、不跟随链接：
+/// 断链（目标已不存在）也能删掉——.NET 用 `File.Exists` 会漏掉断链。目录不是 shim 文件，跳过。
+fn remove_shim_file(path: &Path) -> anyhow::Result<()> {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if md.is_dir() {
+        return Ok(());
+    }
+    println!("removing shim {}", path.display());
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,6 +928,124 @@ mod tests {
             blocker.is_file(),
             "failed shortcut must not create a directory"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---------- Task 5.4: 卸载删除 ----------
+
+    #[test]
+    fn remove_shims_deletes_symlink_shell_script_and_legacy_keys() {
+        let root = tmp_root("rm_all");
+        let (install_root, install_full) = make_installed(&root);
+        let pkg = json!({
+            "shim": {
+                "windows": {
+                    "symlink": {"fnm.exe": "fnm.exe", "tools/fnm.exe": "fnm.exe"},
+                    "shell_script": {"fnm.cmd": "@\"{PKG_INSTALL_DIR}\\fnm.exe\" %*"}
+                }
+            },
+            "symlinks": {"legacy.exe": "fnm.exe"}
+        });
+        create_shims(&pkg, "windows", &install_root, &install_full).unwrap();
+        let shims = install_root.join("shims");
+        // legacy 顶层键不由 create_shims 创建：手工放一个陈旧文件
+        std::fs::write(shims.join("legacy.exe"), b"stale").unwrap();
+        assert!(shims.join("fnm.exe").is_symlink());
+        assert!(shims.join("tools/fnm.exe").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(shims.join("fnm.cmd")).unwrap(),
+            format!("@\"{}\\fnm.exe\" %*", install_full.display())
+        );
+
+        remove_shims(&pkg, "windows", &install_root).unwrap();
+
+        assert!(!shims.join("fnm.exe").exists());
+        assert!(!shims.join("tools/fnm.exe").exists());
+        assert!(!shims.join("fnm.cmd").exists());
+        assert!(!shims.join("legacy.exe").exists());
+        // 只删 shim，绝不碰安装目录
+        assert!(install_full.join("fnm.exe").is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn remove_shims_deletes_real_symlinks_without_touching_targets() {
+        let root = tmp_root("rm_real_link");
+        let (install_root, install_full) = make_installed(&root);
+        let link = install_root.join("shims/fnm.exe");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        make_link(&link, &install_full.join("fnm.exe")).unwrap();
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "MZ-new");
+
+        let pkg = json!({"shim": {"windows": {"symlink": {"fnm.exe": "fnm.exe"}}}});
+        remove_shims(&pkg, "windows", &install_root).unwrap();
+
+        assert!(!link.exists());
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            std::fs::read_to_string(install_full.join("fnm.exe")).unwrap(),
+            "MZ-new"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn remove_shims_silently_skips_missing_files_and_other_os() {
+        let root = tmp_root("rm_missing");
+        let (install_root, _install_full) = make_installed(&root);
+        let shims = install_root.join("shims");
+        std::fs::create_dir_all(&shims).unwrap();
+
+        // 声明了但文件不存在 → 静默跳过
+        let pkg = json!({"shim": {"windows": {"symlink": {"a.exe": "fnm.exe"}, "shell_script": {"a.cmd": "x"}}}});
+        remove_shims(&pkg, "windows", &install_root).unwrap();
+
+        // 当前 os 段不匹配 → 不动别人的 shim
+        std::fs::write(shims.join("fnm.cmd"), b"keep").unwrap();
+        remove_shims(&pkg, "linux", &install_root).unwrap();
+        assert!(shims.join("fnm.cmd").is_file());
+
+        // 畸形键（空键、非字符串值）与空节点也要安全
+        let weird = json!({
+            "shim": {"windows": {"symlink": {"": "x", "n": 1}, "shell_script": 3}},
+            "symlinks": {"": "y", "n": 2}
+        });
+        remove_shims(&weird, "windows", &install_root).unwrap();
+        assert_eq!(shim_names(&install_root), vec!["fnm.cmd".to_string()]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn remove_desktop_shortcuts_is_noop_without_matching_os() {
+        // 任何平台都安全：os 段不匹配，绝不碰真实桌面
+        let pkg =
+            json!({"shim": {"windows": {"desktop_shortcut": {"My App": {"target": "fnm.exe"}}}}});
+        remove_desktop_shortcuts(&pkg, "linux").unwrap();
+        remove_desktop_shortcuts(&json!({"symlinks": {"x": "y"}}), "windows").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_desktop_shortcuts_deletes_lnk_and_warns_on_failure() {
+        let root = tmp_root("rm_lnk");
+        let desktop = root.join("Desktop");
+        std::fs::create_dir_all(&desktop).unwrap();
+        std::fs::write(desktop.join("My App.lnk"), b"lnk").unwrap();
+
+        let ds = json!({"My App": {"target": "fnm.exe"}, "Missing One": {"target": "b.exe"}});
+        remove_desktop_shortcuts_in(ds.as_object().unwrap(), &desktop);
+        assert!(!desktop.join("My App.lnk").exists());
+
+        // 已删除的条目再来一次 → 静默跳过
+        remove_desktop_shortcuts_in(ds.as_object().unwrap(), &desktop);
+
+        // .lnk 位置上是个目录 → remove_file 失败，只 warning 不 panic
+        let blocker = desktop.join("Blocked.lnk");
+        std::fs::create_dir_all(&blocker).unwrap();
+        let blocked = json!({"Blocked": {"target": "c.exe"}});
+        remove_desktop_shortcuts_in(blocked.as_object().unwrap(), &desktop);
+        assert!(blocker.is_dir());
+
         std::fs::remove_dir_all(&root).ok();
     }
 }
