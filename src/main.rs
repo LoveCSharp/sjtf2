@@ -21,4 +21,3 @@ fn main() {
     // Full command wiring arrives in Task 8.x; the skeleton only builds.
     println!("sjtf - skeleton (commands arrive in Task 8)");
 }
-

@@ -56,11 +56,7 @@ pub fn update_remote(
     )
 }
 
-pub fn load(
-    data_dir: &Path,
-    cfg: &SjtfConfig,
-    dl: DownloadFn,
-) -> anyhow::Result<LoadedPackages> {
+pub fn load(data_dir: &Path, cfg: &SjtfConfig, dl: DownloadFn) -> anyhow::Result<LoadedPackages> {
     let base_path = data_dir.join("pkgs.json");
     if !base_path.exists() {
         let remote = cfg.pkgs_remote_url();
@@ -81,10 +77,7 @@ pub fn load(
         for (key, value) in custom {
             let lower = key.to_lowercase();
             // 大小写不敏感匹配：命中则删除 base 原键（仅保留 custom 拼写一条）
-            let existing_key = root
-                .keys()
-                .find(|k| k.to_lowercase() == lower)
-                .cloned();
+            let existing_key = root.keys().find(|k| k.to_lowercase() == lower).cloned();
             match existing_key {
                 Some(old) => {
                     root.remove(&old);
@@ -132,7 +125,14 @@ mod tests {
         d
     }
 
-    fn stub_dl(_url: &str, dest: &Path, _label: Option<&str>, _a: i64, _b: i64, _c: i64) -> anyhow::Result<()> {
+    fn stub_dl(
+        _url: &str,
+        dest: &Path,
+        _label: Option<&str>,
+        _a: i64,
+        _b: i64,
+        _c: i64,
+    ) -> anyhow::Result<()> {
         // 模拟远程 pkgs.json
         std::fs::write(dest, br#"{"remote-only":{"description":"from remote"}}"#)?;
         Ok(())
@@ -190,7 +190,11 @@ mod tests {
     fn custom_only_key_is_new() {
         let dir = data("new");
         write(&dir, "pkgs.json", BASE_PKGS);
-        write(&dir, "pkgs_custom.json", r#"{"mytool":{"description":"mine"}}"#);
+        write(
+            &dir,
+            "pkgs_custom.json",
+            r#"{"mytool":{"description":"mine"}}"#,
+        );
         let loaded = load(&dir, &cfg_with(""), stub_dl).unwrap();
         assert!(loaded.new_keys.contains("mytool"));
         assert!(loaded.overridden_keys.is_empty());
@@ -218,7 +222,13 @@ mod tests {
     fn update_remote_downloads_to_dest() {
         let dir = data("update");
         let dest = dir.join("pkgs.json");
-        update_remote("https://example.com/pkgs.json", &dest, &cfg_with(""), stub_dl).unwrap();
+        update_remote(
+            "https://example.com/pkgs.json",
+            &dest,
+            &cfg_with(""),
+            stub_dl,
+        )
+        .unwrap();
         let text = std::fs::read_to_string(&dest).unwrap();
         assert!(text.contains("remote-only"));
         std::fs::remove_dir_all(&dir).ok();

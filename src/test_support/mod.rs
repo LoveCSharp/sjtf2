@@ -91,7 +91,11 @@ where
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-    let req = Request { method, path, headers };
+    let req = Request {
+        method,
+        path,
+        headers,
+    };
     let resp = handler(&req);
 
     // HEAD 不返回体（标准行为）

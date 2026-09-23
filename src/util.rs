@@ -31,8 +31,8 @@ pub fn cleanup_partial_download(dest: &Path) {
         Some(name) => format!("{}.parts_*", name.to_string_lossy()),
         None => return,
     };
-    if let Some(parent) = dest.parent() {
-        if let Ok(entries) = std::fs::read_dir(parent) {
+    if let Some(parent) = dest.parent()
+        && let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {
                 let fname = entry.file_name();
                 if glob_match(&pattern, &fname.to_string_lossy()) {
@@ -40,7 +40,6 @@ pub fn cleanup_partial_download(dest: &Path) {
                 }
             }
         }
-    }
 }
 
 /// 仅支持 `*` 通配的最小 glob 匹配（parts 目录名用）。
@@ -90,7 +89,7 @@ pub fn replace_placeholders(text: &str, pkg_install_dir: &str, install_dir: &str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::anyhow;
+    
 
     #[test]
     fn format_size_boundaries() {
@@ -100,7 +99,10 @@ mod tests {
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(1024 * 1024), "1.0 MB");
         assert_eq!(format_size(1024 * 1024 * 1024), "1.00 GB");
-        assert_eq!(format_size(1024 * 1024 * 1024 + 512 * 1024 * 1024), "1.50 GB");
+        assert_eq!(
+            format_size(1024 * 1024 * 1024 + 512 * 1024 * 1024),
+            "1.50 GB"
+        );
     }
 
     #[test]
@@ -131,7 +133,11 @@ mod tests {
     #[test]
     fn replace_placeholders_case_insensitive() {
         assert_eq!(
-            replace_placeholders("@\"{pkg_install_dir}\\fnm.exe\" %*", "C:\\pkgs\\langs\\fnm", "C:\\pkgs"),
+            replace_placeholders(
+                "@\"{pkg_install_dir}\\fnm.exe\" %*",
+                "C:\\pkgs\\langs\\fnm",
+                "C:\\pkgs"
+            ),
             "@\"C:\\pkgs\\langs\\fnm\\fnm.exe\" %*"
         );
         assert_eq!(

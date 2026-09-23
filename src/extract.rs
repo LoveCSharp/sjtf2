@@ -7,7 +7,7 @@
 //! - 7z 走 `ArchiveReader::for_each_entries` 逐条目流式读取（不用 `decompress_file`）
 
 use crate::paths::cache_dir;
-use crate::progress::{format_progress_line, ProgressRenderer, SpeedWindow};
+use crate::progress::{ProgressRenderer, SpeedWindow, format_progress_line};
 use anyhow::Context;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -544,10 +544,7 @@ mod tests {
         let zip = dir.join("tool.zip");
         make_zip(
             &zip,
-            &[
-                ("tool/bin/tool.exe", b"MZ"),
-                ("tool/README.txt", b"readme"),
-            ],
+            &[("tool/bin/tool.exe", b"MZ"), ("tool/README.txt", b"readme")],
         )
         .unwrap();
         let dest = dir.join("out");

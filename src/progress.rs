@@ -80,7 +80,10 @@ pub fn format_progress_line(
             }
             line
         }
-        None => format!("{label} {} downloaded... ({speed})", format_size(downloaded)),
+        None => format!(
+            "{label} {} downloaded... ({speed})",
+            format_size(downloaded)
+        ),
     }
 }
 
@@ -123,13 +126,19 @@ mod tests {
     fn progress_line_known_total() {
         let line = format_progress_line("fnm: downloading", 512, Some(1024), 1024.0, None);
         // {percent:3} 右对齐宽度 3（.NET 的 {percent,3} 语义）→ " 50%"
-        assert_eq!(line, "fnm: downloading [██████████          ]  50% 512 B/1.0 KB (1.0 KB/s)");
+        assert_eq!(
+            line,
+            "fnm: downloading [██████████          ]  50% 512 B/1.0 KB (1.0 KB/s)"
+        );
     }
 
     #[test]
     fn progress_line_clamps_fill() {
         let line = format_progress_line("x", 10, Some(1), 0.0, None);
-        assert!(line.contains("[████████████████████]"), "bar must clamp: {line}");
+        assert!(
+            line.contains("[████████████████████]"),
+            "bar must clamp: {line}"
+        );
         // percent 不 clamp（.NET 同语义：raw percent 右对齐），10/1 → 1000%
         assert!(line.contains("1000%"), "got: {line}");
     }
@@ -161,7 +170,10 @@ mod tests {
         w.sample(0);
         std::thread::sleep(std::time::Duration::from_millis(120));
         let speed = w.sample(120);
-        assert!(speed > 500.0 && speed < 2000.0, "speed out of range: {speed}");
+        assert!(
+            speed > 500.0 && speed < 2000.0,
+            "speed out of range: {speed}"
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! probe（HEAD 探测大小与 Range 支持）→ 判定分块或单流 → Task 3.4 补分块并发。
 //! UA 由调用方传入（main 从 config 读取）；签名最终须匹配 packages::DownloadFn。
 
-use crate::progress::{format_progress_line, ProgressRenderer, SpeedWindow};
+use crate::progress::{ProgressRenderer, SpeedWindow, format_progress_line};
 use crate::util::{cleanup_partial_download, format_size};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -39,7 +39,10 @@ pub fn probe(url: &str, ua: &str) -> Option<ProbeResult> {
         .and_then(|v| v.to_str().ok())
         .map(|v| v.eq_ignore_ascii_case("bytes"))
         .unwrap_or(false);
-    Some(ProbeResult { total_size, accept_ranges })
+    Some(ProbeResult {
+        total_size,
+        accept_ranges,
+    })
 }
 
 /// 从响应头解析 Content-Length（HEAD/206 场景都必须用这个，见 probe 注释）。
@@ -85,10 +88,22 @@ pub fn download_single_stream(
                 if now.duration_since(last).as_millis() >= 100 || downloaded == total {
                     last = now;
                     let speed = window.sample(downloaded);
-                    renderer.write_line(&format_progress_line(label, downloaded, Some(total), speed, None));
+                    renderer.write_line(&format_progress_line(
+                        label,
+                        downloaded,
+                        Some(total),
+                        speed,
+                        None,
+                    ));
                 }
             }
-            renderer.write_line(&format_progress_line(label, downloaded, Some(total), window.sample(downloaded), None));
+            renderer.write_line(&format_progress_line(
+                label,
+                downloaded,
+                Some(total),
+                window.sample(downloaded),
+                None,
+            ));
             renderer.end_line();
         }
         (Some(label), None) => {
@@ -108,7 +123,8 @@ pub fn download_single_stream(
                 if now.duration_since(last).as_millis() >= 100 {
                     last = now;
                     let speed = window.sample(downloaded);
-                    renderer.write_line(&format_progress_line(label, downloaded, None, speed, None));
+                    renderer
+                        .write_line(&format_progress_line(label, downloaded, None, speed, None));
                 }
             }
             renderer.end_line();
@@ -173,7 +189,12 @@ pub fn plan_chunks(total: u64, connections: i64) -> Vec<Chunk> {
 /// - 初始连接 = min(split, max_conn)
 /// - 文件 < min_split*连接数 时收缩为 文件大小/min_split（≥1）
 /// - 结果 clamp 1~16；<2 → 单流
-pub fn actual_connections(file_size: u64, max_conn: i64, split: i64, min_split_mb: i64) -> Option<i64> {
+pub fn actual_connections(
+    file_size: u64,
+    max_conn: i64,
+    split: i64,
+    min_split_mb: i64,
+) -> Option<i64> {
     let max_conn = max_conn.clamp(1, 16);
     let split = split.clamp(1, 16);
     let min_chunk_bytes = (min_split_mb.clamp(1, 1024) as u64) * 1024 * 1024;
@@ -304,7 +325,13 @@ fn run_and_merge(
             }
             let d = shared.downloaded.load(Ordering::Relaxed);
             let speed = window.sample(d);
-            renderer.write_line(&format_progress_line(label, d, Some(total), speed, Some((n, n))));
+            renderer.write_line(&format_progress_line(
+                label,
+                d,
+                Some(total),
+                speed,
+                Some((n, n)),
+            ));
             renderer.end_line();
         });
 
@@ -318,7 +345,7 @@ fn run_and_merge(
                     return;
                 }
                 let part = parts_dir.join(format!("chunk_{i:04}"));
-                match download_chunk_to_file(&client, url, chunk, &part, &shared) {
+                match download_chunk_to_file(&client, url, chunk, &part, shared) {
                     Ok(()) => {
                         shared.completed.fetch_add(1, Ordering::Relaxed);
                     }
@@ -407,10 +434,7 @@ const TAR_COMPRESSION_EXTS: &[&str] = &[
 /// 从文件名提取扩展名（含点）；识别 `.tar.*` 复合扩展名。
 /// 剥掉 query/fragment；dot 在首位或末尾 → 无扩展名。
 pub fn extract_extension_from_filename(filename: &str) -> String {
-    let name = filename
-        .split_once('?')
-        .map(|(a, _)| a)
-        .unwrap_or(filename);
+    let name = filename.split_once('?').map(|(a, _)| a).unwrap_or(filename);
     let name = name.split_once('#').map(|(a, _)| a).unwrap_or(name);
     let Some(dot) = name.rfind('.') else {
         return String::new();
@@ -449,13 +473,12 @@ fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
-            if let Some(hex) = hex {
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
+            if let Some(hex) = hex
+                && let Ok(b) = u8::from_str_radix(hex, 16) {
                     out.push(b);
                     i += 3;
                     continue;
                 }
-            }
         }
         out.push(bytes[i]);
         i += 1;
@@ -550,14 +573,24 @@ mod tests {
     }
 
     fn ok_response(body: Vec<u8>, headers: Vec<(String, String)>) -> Response {
-        Response { status: 200, headers, body }
+        Response {
+            status: 200,
+            headers,
+            body,
+        }
     }
 
     #[test]
     fn probe_reports_size_and_ranges() {
         let srv = FakeServer::spawn(|req: &Request| {
             assert_eq!(req.method, "HEAD");
-            ok_response(Vec::new(), vec![("Content-Length".into(), "10".into()), ("Accept-Ranges".into(), "bytes".into())])
+            ok_response(
+                Vec::new(),
+                vec![
+                    ("Content-Length".into(), "10".into()),
+                    ("Accept-Ranges".into(), "bytes".into()),
+                ],
+            )
         });
         let probe = probe(&srv.url("/f"), &ua()).expect("probe ok");
         assert_eq!(probe.total_size, Some(10));
@@ -566,7 +599,11 @@ mod tests {
 
     #[test]
     fn probe_none_on_405_head() {
-        let srv = FakeServer::spawn(|_req: &Request| Response { status: 405, headers: vec![], body: b"no head".to_vec() });
+        let srv = FakeServer::spawn(|_req: &Request| Response {
+            status: 405,
+            headers: vec![],
+            body: b"no head".to_vec(),
+        });
         assert!(probe(&srv.url("/f"), &ua()).is_none());
     }
 
@@ -636,7 +673,11 @@ mod tests {
                 if ranges {
                     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
                 }
-                return Response { status: 200, headers, body: Vec::new() };
+                return Response {
+                    status: 200,
+                    headers,
+                    body: Vec::new(),
+                };
             }
             if let Some(range) = req.headers.get("range") {
                 // "bytes=a-b"
@@ -650,7 +691,10 @@ mod tests {
                     status: 206,
                     headers: vec![
                         ("Content-Length".to_string(), slice.len().to_string()),
-                        ("Content-Range".to_string(), format!("bytes {a}-{b}/{}", body.len())),
+                        (
+                            "Content-Range".to_string(),
+                            format!("bytes {a}-{b}/{}", body.len()),
+                        ),
                     ],
                     body: slice,
                 };
@@ -664,7 +708,9 @@ mod tests {
     }
 
     fn two_mb_body() -> Vec<u8> {
-        (0..2 * 1024 * 1024 + 100).map(|i| (i % 251) as u8).collect()
+        (0..2 * 1024 * 1024 + 100)
+            .map(|i| (i % 251) as u8)
+            .collect()
     }
 
     #[test]
@@ -724,7 +770,11 @@ mod tests {
                     body: slice,
                 };
             }
-            Response { status: 200, headers: vec![], body: body.clone() }
+            Response {
+                status: 200,
+                headers: vec![],
+                body: body.clone(),
+            }
         });
         let dest = tmp_dest("chunked_badlen");
         let err = download_chunked(&srv.url("/big.bin"), &dest, None, 2, 2, 1).unwrap_err();
@@ -767,7 +817,11 @@ mod tests {
                 let n = calls.fetch_add(1, Ordering::SeqCst);
                 if n == 1 {
                     // 第二个 Range 请求：连接直接 500
-                    return Response { status: 500, headers: vec![], body: b"boom".to_vec() };
+                    return Response {
+                        status: 500,
+                        headers: vec![],
+                        body: b"boom".to_vec(),
+                    };
                 }
                 let spec = range.strip_prefix("bytes=").unwrap_or("");
                 let (a, b) = spec.split_once('-').unwrap_or(("0", "0"));
@@ -780,18 +834,25 @@ mod tests {
                     body: slice,
                 };
             }
-            Response { status: 200, headers: vec![], body: body.clone() }
+            Response {
+                status: 200,
+                headers: vec![],
+                body: body.clone(),
+            }
         });
         let dest = tmp_dest("chunked_partial_fail");
         let err = download_chunked(&srv.url("/big.bin"), &dest, None, 2, 2, 1).unwrap_err();
-        assert!(err.to_string().contains("range request failed"), "err: {err}");
+        assert!(
+            err.to_string().contains("range request failed"),
+            "err: {err}"
+        );
         assert!(!dest.exists());
         let parent = dest.parent().unwrap();
         assert!(
-            !std::fs::read_dir(parent).unwrap().filter_map(|e| e.ok()).any(|e| e
-                .file_name()
-                .to_string_lossy()
-                .contains(".parts_")),
+            !std::fs::read_dir(parent)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".parts_")),
             "parts must be cleaned even when one chunk failed"
         );
     }
@@ -836,7 +897,10 @@ mod tests {
             Some("tool.zip")
         );
         assert_eq!(filename_from_content_disposition("attachment"), None);
-        assert_eq!(filename_from_content_disposition("attachment; filename=\"\""), None);
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename=\"\""),
+            None
+        );
     }
 
     #[test]
@@ -851,14 +915,19 @@ mod tests {
             Some("passwd")
         );
         assert_eq!(
-            filename_from_content_disposition("attachment; filename=\"dir/sub/tool.zip\"").as_deref(),
+            filename_from_content_disposition("attachment; filename=\"dir/sub/tool.zip\"")
+                .as_deref(),
             Some("tool.zip")
         );
         assert_eq!(
-            filename_from_content_disposition("attachment; filename=\"dir\\sub\\tool.zip\"").as_deref(),
+            filename_from_content_disposition("attachment; filename=\"dir\\sub\\tool.zip\"")
+                .as_deref(),
             Some("tool.zip")
         );
-        assert_eq!(filename_from_content_disposition("attachment; filename=\"..\""), None);
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename=\"..\""),
+            None
+        );
     }
 
     #[test]
@@ -874,12 +943,18 @@ mod tests {
                 body: b"data".to_vec(),
             }
         });
-        assert_eq!(peek_filename(&srv.url("/f"), &ua()).as_deref(), Some("peeked.zip"));
+        assert_eq!(
+            peek_filename(&srv.url("/f"), &ua()).as_deref(),
+            Some("peeked.zip")
+        );
     }
 
     #[test]
     fn resolve_extension_prefers_suggested_then_url() {
-        assert_eq!(resolve_extension(Some("a.tar.gz"), "https://x/b.zip"), ".tar.gz");
+        assert_eq!(
+            resolve_extension(Some("a.tar.gz"), "https://x/b.zip"),
+            ".tar.gz"
+        );
         assert_eq!(resolve_extension(None, "https://x/b.zip"), ".zip");
         assert_eq!(resolve_extension(Some("noext"), "https://x/b.zip"), ".zip"); // 建议名无扩展名 → 回落 URL
         assert_eq!(resolve_extension(None, "https://x/b"), "");

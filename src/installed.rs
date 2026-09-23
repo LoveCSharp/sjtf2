@@ -86,7 +86,10 @@ pub fn save(path: &Path, map: &BTreeMap<String, InstalledInfo>) -> anyhow::Resul
     let mut obj = serde_json::Map::new();
     for (name, info) in map {
         let mut entry = serde_json::Map::new();
-        entry.insert("type".to_string(), serde_json::Value::from(info.pkg_type.clone()));
+        entry.insert(
+            "type".to_string(),
+            serde_json::Value::from(info.pkg_type.clone()),
+        );
         if !info.uninstall_program.is_empty() {
             entry.insert(
                 "uninstall_program".to_string(),
@@ -99,7 +102,10 @@ pub fn save(path: &Path, map: &BTreeMap<String, InstalledInfo>) -> anyhow::Resul
                 serde_json::Value::from(info.uninstall_params.clone()),
             );
         }
-        entry.insert("version".to_string(), serde_json::Value::from(info.version.clone()));
+        entry.insert(
+            "version".to_string(),
+            serde_json::Value::from(info.version.clone()),
+        );
         obj.insert(name.clone(), serde_json::Value::Object(entry));
     }
     if let Some(parent) = path.parent() {
@@ -197,16 +203,29 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(
             "zz".to_string(),
-            InstalledInfo { version: "9".into(), pkg_type: "installer".into(), uninstall_program: "u.exe".into(), uninstall_params: "".into() },
+            InstalledInfo {
+                version: "9".into(),
+                pkg_type: "installer".into(),
+                uninstall_program: "u.exe".into(),
+                uninstall_params: "".into(),
+            },
         );
         map.insert(
             "aa".to_string(),
-            InstalledInfo { version: "1".into(), pkg_type: "portable-executable".into(), uninstall_program: "".into(), uninstall_params: "".into() },
+            InstalledInfo {
+                version: "1".into(),
+                pkg_type: "portable-executable".into(),
+                uninstall_program: "".into(),
+                uninstall_params: "".into(),
+            },
         );
         save(&p, &map).unwrap();
         let text = std::fs::read_to_string(&p).unwrap();
         // 有序键 + uninstall 仅在非空时出现 + 紧凑无缩进
-        assert_eq!(text, r#"{"aa":{"type":"portable-executable","version":"1"},"zz":{"type":"installer","uninstall_program":"u.exe","version":"9"}}"#);
+        assert_eq!(
+            text,
+            r#"{"aa":{"type":"portable-executable","version":"1"},"zz":{"type":"installer","uninstall_program":"u.exe","version":"9"}}"#
+        );
         // 回读一致
         assert_eq!(load(&p).unwrap(), map);
         std::fs::remove_dir_all(&dir).ok();

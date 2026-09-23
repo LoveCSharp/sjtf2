@@ -41,38 +41,38 @@ pub fn create_shims(
             }
             let target_full = install_full.join(target_rel);
             println!("shim {} -> {}", link_path.display(), target_full.display());
-                create_symlink(&link_path, &target_full)?;
-                set_executable(&link_path);
-            }
+            create_symlink(&link_path, &target_full)?;
+            set_executable(&link_path);
         }
-
-        if let Some(scripts) = os_obj.get("shell_script").and_then(Value::as_object) {
-            let install_root_text = install_root.to_string_lossy();
-            let install_full_text = install_full.to_string_lossy();
-            for (script_name, content) in scripts {
-                let Some(content) = content.as_str() else {
-                    continue;
-                };
-                if script_name.is_empty() || content.is_empty() {
-                    continue;
-                }
-                let script_path = shims_root.join(script_name);
-                if let Some(parent) = script_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let replaced = replace_placeholders(content, &install_full_text, &install_root_text);
-                println!("shim {}", script_path.display());
-                write_utf8_no_bom(&script_path, &replaced)?;
-                set_executable(&script_path);
-            }
-        }
-
-        if let Some(ds_obj) = os_obj.get("desktop_shortcut").and_then(Value::as_object) {
-            create_desktop_shortcuts(ds_obj, install_root, install_full)?;
-        }
-
-        Ok(())
     }
+
+    if let Some(scripts) = os_obj.get("shell_script").and_then(Value::as_object) {
+        let install_root_text = install_root.to_string_lossy();
+        let install_full_text = install_full.to_string_lossy();
+        for (script_name, content) in scripts {
+            let Some(content) = content.as_str() else {
+                continue;
+            };
+            if script_name.is_empty() || content.is_empty() {
+                continue;
+            }
+            let script_path = shims_root.join(script_name);
+            if let Some(parent) = script_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let replaced = replace_placeholders(content, &install_full_text, &install_root_text);
+            println!("shim {}", script_path.display());
+            write_utf8_no_bom(&script_path, &replaced)?;
+            set_executable(&script_path);
+        }
+    }
+
+    if let Some(ds_obj) = os_obj.get("desktop_shortcut").and_then(Value::as_object) {
+        create_desktop_shortcuts(ds_obj, install_root, install_full)?;
+    }
+
+    Ok(())
+}
 
 /// `{install_root}/shims` 目录。
 fn shims_root(install_root: &Path) -> PathBuf {

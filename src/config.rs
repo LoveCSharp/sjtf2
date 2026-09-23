@@ -283,11 +283,20 @@ user_agent = "Custom/1.0"
         let dir = tmp_dir("gen");
         let path = dir.join("config.toml");
         assert!(ensure_default_config(&path).unwrap());
-        assert!(!ensure_default_config(&path).unwrap(), "second call must be false");
+        assert!(
+            !ensure_default_config(&path).unwrap(),
+            "second call must be false"
+        );
 
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("[aria2]"), "template must not contain [aria2] section");
-        assert!(!text.contains("aria2_enable"), "template must not contain aria2_enable");
+        assert!(
+            !text.contains("[aria2]"),
+            "template must not contain [aria2] section"
+        );
+        assert!(
+            !text.contains("aria2_enable"),
+            "template must not contain aria2_enable"
+        );
         assert!(text.contains("[download]"));
         assert!(text.contains("max_connection_per_server"));
         assert!(text.contains("[http.request.header]"));
