@@ -2,6 +2,7 @@
 //! Tools.CreateSymlink / Tools.CreateShortcut，以及 Program.cs uninstall 流程里的删 shim 分支。
 //! 三类 shim 的行为契约见 openspec/changes/migrate-sjtf-to-rust/specs/shims/spec.md。
 
+use crate::util::replace_placeholders;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -40,13 +41,34 @@ pub fn create_shims(
             }
             let target_full = install_full.join(target_rel);
             println!("shim {} -> {}", link_path.display(), target_full.display());
-            create_symlink(&link_path, &target_full)?;
-            set_executable(&link_path);
+                create_symlink(&link_path, &target_full)?;
+                set_executable(&link_path);
+            }
         }
-    }
 
-    Ok(())
-}
+        if let Some(scripts) = os_obj.get("shell_script").and_then(Value::as_object) {
+            let install_root_text = install_root.to_string_lossy();
+            let install_full_text = install_full.to_string_lossy();
+            for (script_name, content) in scripts {
+                let Some(content) = content.as_str() else {
+                    continue;
+                };
+                if script_name.is_empty() || content.is_empty() {
+                    continue;
+                }
+                let script_path = shims_root.join(script_name);
+                if let Some(parent) = script_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let replaced = replace_placeholders(content, &install_full_text, &install_root_text);
+                println!("shim {}", script_path.display());
+                write_utf8_no_bom(&script_path, &replaced)?;
+                set_executable(&script_path);
+            }
+        }
+
+        Ok(())
+    }
 
 /// `{install_root}/shims` 目录。
 fn shims_root(install_root: &Path) -> PathBuf {
@@ -121,6 +143,13 @@ fn create_symlink(link_path: &Path, target_path: &Path) -> anyhow::Result<()> {
             target_path.display()
         )
     })
+}
+
+/// 以 UTF-8 无 BOM 写文本文件。Rust 的 `&str` 本身就是无 BOM UTF-8；显式封装以对齐 .NET 的
+/// `new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)` 并防回归。
+fn write_utf8_no_bom(path: &Path, text: &str) -> anyhow::Result<()> {
+    std::fs::write(path, text.as_bytes())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -298,6 +327,88 @@ mod tests {
             // Windows 没有 unix 模式位：只验证链接确实创建了
             assert!(link.is_symlink());
         }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---------- Task 5.2: shell_script ----------
+
+    #[test]
+    fn shell_script_replaces_placeholders_case_insensitively() {
+        let root = tmp_root("shell_replace");
+        let (install_root, install_full) = make_installed(&root);
+        let pkg = json!({"shim": {"windows": {"shell_script": {
+            "fnm.cmd": "@\"{PKG_INSTALL_DIR}\\fnm.exe\" %*",
+            "up.sh": "#!/bin/sh\nexec {pkg_install_dir}/fnm --root {INSTALL_DIR} \"$@\"\n"
+        }}}});
+        create_shims(&pkg, "windows", &install_root, &install_full).unwrap();
+
+        let expected_exe = format!("{}\\fnm.exe", install_full.display());
+        let cmd = std::fs::read_to_string(install_root.join("shims/fnm.cmd")).unwrap();
+        assert_eq!(cmd, format!("@\"{expected_exe}\" %*"));
+
+        let sh = std::fs::read_to_string(install_root.join("shims/up.sh")).unwrap();
+        assert_eq!(
+            sh,
+            format!(
+                "#!/bin/sh\nexec {}/fnm --root {} \"$@\"\n",
+                install_full.display(),
+                install_root.display()
+            )
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn shell_script_is_written_as_utf8_without_bom() {
+        let root = tmp_root("shell_bom");
+        let (install_root, install_full) = make_installed(&root);
+        let pkg = json!({"shim": {"linux": {"shell_script": {"fnm": "#!/bin/sh\necho 中文\n"}}}});
+        create_shims(&pkg, "linux", &install_root, &install_full).unwrap();
+
+        let path = install_root.join("shims/fnm");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "shell script must be UTF-8 without BOM: {bytes:02x?}"
+        );
+        // 多字节内容原样落盘（UTF-8）
+        assert!(bytes.windows(3).any(|w| w == [0xE4, 0xB8, 0xAD]));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn shell_script_supports_nested_keys_and_sets_exec_bit() {
+        let root = tmp_root("shell_nested");
+        let (install_root, install_full) = make_installed(&root);
+        let pkg = json!({"shim": {"linux": {"shell_script": {"sub/dir/fnm.sh": "#!/bin/sh\n"}}}});
+        create_shims(&pkg, "linux", &install_root, &install_full).unwrap();
+
+        let path = install_root.join("shims/sub/dir/fnm.sh");
+        assert!(path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(path.is_file());
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn shell_script_ignores_empty_content_and_non_string_values() {
+        let root = tmp_root("shell_invalid");
+        let (install_root, install_full) = make_installed(&root);
+        let pkg = json!({"shim": {"windows": {"shell_script": {
+            "empty.cmd": "",
+            "num.cmd": 7,
+            "ok.cmd": "echo {INSTALL_DIR}"
+        }}}});
+        create_shims(&pkg, "windows", &install_root, &install_full).unwrap();
+        assert_eq!(shim_names(&install_root), vec!["ok.cmd".to_string()]);
         std::fs::remove_dir_all(&root).ok();
     }
 }
