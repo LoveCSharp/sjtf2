@@ -32,14 +32,15 @@ pub fn cleanup_partial_download(dest: &Path) {
         None => return,
     };
     if let Some(parent) = dest.parent()
-        && let Ok(entries) = std::fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                if glob_match(&pattern, &fname.to_string_lossy()) {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
+        && let Ok(entries) = std::fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            if glob_match(&pattern, &fname.to_string_lossy()) {
+                let _ = std::fs::remove_dir_all(entry.path());
             }
         }
+    }
 }
 
 /// 仅支持 `*` 通配的最小 glob 匹配（parts 目录名用）。
@@ -89,7 +90,6 @@ pub fn replace_placeholders(text: &str, pkg_install_dir: &str, install_dir: &str
 #[cfg(test)]
 mod tests {
     use super::*;
-    
 
     #[test]
     fn format_size_boundaries() {

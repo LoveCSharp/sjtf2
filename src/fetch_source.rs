@@ -50,7 +50,11 @@ fn find_script(scripts_root: &Path, source_name: &str) -> Option<PathBuf> {
     known_names(scripts_root)
         .into_iter()
         .find(|n| n.eq_ignore_ascii_case(source_name))
-        .map(|n| scripts_root.join("fetch").join(format!("{n}{FETCH_SUFFIX}")))
+        .map(|n| {
+            scripts_root
+                .join("fetch")
+                .join(format!("{n}{FETCH_SUFFIX}"))
+        })
 }
 
 /// 解析包的下载计划（对齐 .NET ScriptFetchSource.ResolveAsync）。
@@ -111,7 +115,10 @@ fn plan_from_script_result(result: &serde_json::Value) -> anyhow::Result<Downloa
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("script result is not a map"))?;
 
-    fn required(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> anyhow::Result<String> {
+    fn required(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> anyhow::Result<String> {
         match obj.get(key) {
             None => anyhow::bail!("script result missing {key}"),
             Some(serde_json::Value::String(s)) => Ok(s.clone()),
@@ -189,11 +196,7 @@ fn fetch() {
         json!({"pkg_install_relative_dir": "cli/sd"})
     }
 
-    fn call(
-        root: &Path,
-        source: &str,
-        pkg: &serde_json::Value,
-    ) -> anyhow::Result<DownloadPlan> {
+    fn call(root: &Path, source: &str, pkg: &serde_json::Value) -> anyhow::Result<DownloadPlan> {
         resolve(
             source,
             root,
@@ -338,10 +341,7 @@ fn fetch() {
     fn resolve_unknown_source_with_empty_registry() {
         let root = tmp_dir("emptyreg");
         let err = call(&root, "nope", &pkg()).unwrap_err();
-        assert!(
-            err.to_string().contains("discovered: (none)"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("discovered: (none)"), "got: {err}");
         std::fs::remove_dir_all(&root).ok();
     }
 
