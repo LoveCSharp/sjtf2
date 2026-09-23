@@ -74,7 +74,10 @@ mod tests {
     fn parses_packages_list_with_aliases() {
         for alias in ["packages list", "pkgs list", "pkgs ls", "packages ls"] {
             let cli = parse(&alias.split(' ').collect::<Vec<_>>()).expect(alias);
-            assert!(matches!(cli.command, Command::Packages(Packages::List)), "{alias}");
+            assert!(
+                matches!(cli.command, Command::Packages(Packages::List)),
+                "{alias}"
+            );
         }
     }
 
@@ -82,7 +85,10 @@ mod tests {
     fn parses_packages_update_with_aliases() {
         for alias in ["packages update", "pkgs update", "pkgs up"] {
             let cli = parse(&alias.split(' ').collect::<Vec<_>>()).expect(alias);
-            assert!(matches!(cli.command, Command::Packages(Packages::Update)), "{alias}");
+            assert!(
+                matches!(cli.command, Command::Packages(Packages::Update)),
+                "{alias}"
+            );
         }
     }
 
@@ -116,7 +122,9 @@ mod tests {
     #[test]
     fn parses_upgrade_variants() {
         let cli = parse(&["upgrade", "fnm"]).unwrap();
-        assert!(matches!(&cli.command, Command::Upgrade { names, all: false } if names == &vec!["fnm".to_string()]));
+        assert!(
+            matches!(&cli.command, Command::Upgrade { names, all: false } if names == &vec!["fnm".to_string()])
+        );
         let cli = parse(&["up", "--all"]).unwrap();
         assert!(matches!(&cli.command, Command::Upgrade { names, all: true } if names.is_empty()));
     }
@@ -131,7 +139,10 @@ mod tests {
 
     #[test]
     fn rejects_install_without_names() {
-        assert!(parse(&["install"]).is_err(), "install requires OneOrMore names");
+        assert!(
+            parse(&["install"]).is_err(),
+            "install requires OneOrMore names"
+        );
     }
 
     #[test]

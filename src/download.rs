@@ -3,7 +3,7 @@
 //! UA 由调用方传入（main 从 config 读取）；签名最终须匹配 packages::DownloadFn。
 
 use crate::progress::{ProgressRenderer, SpeedWindow, format_progress_line};
-use crate::util::{cleanup_partial_download, format_size};
+use crate::util::cleanup_partial_download;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -147,12 +147,6 @@ pub fn download_single_stream(
 /// 下载失败时由调用方调用：清理半成品目标文件与 parts 目录（Task 3.4 引入 parts）。
 pub fn cleanup_on_failure(dest: &Path) {
     cleanup_partial_download(dest);
-}
-
-/// 供测试引用的重导出（保持格式统一）。
-#[allow(dead_code)]
-pub(crate) fn _fmt(b: u64) -> String {
-    format_size(b)
 }
 
 /// 一个分块：文件内偏移 + 长度。

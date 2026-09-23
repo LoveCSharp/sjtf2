@@ -19,12 +19,6 @@ pub struct PkgsConfig {
     pub remote_url: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct GithubConfig {
-    pub token_classic: Option<String>,
-    pub proxy: Option<String>,
-}
-
 /// [download]：字段用 Option 以区分"未配置"（取缺省）与"配置了"（clamp 后使用）。
 /// aria2_enable 故意不建模：迁移后 aria2 已移除（Task 2.6 验证容忍解析）。
 #[derive(Debug, Default, Deserialize)]
@@ -41,8 +35,6 @@ pub struct SjtfConfig {
     pub general: GeneralConfig,
     #[serde(default)]
     pub pkgs: PkgsConfig,
-    #[serde(default)]
-    pub github: GithubConfig,
     #[serde(default)]
     pub download: DownloadConfig,
 }
@@ -68,18 +60,6 @@ impl SjtfConfig {
 
     pub fn pkgs_remote_url(&self) -> String {
         self.pkgs.remote_url.clone().unwrap_or_default()
-    }
-
-    /// 仅 ghp_ 前缀的 classic token 视为有效（对齐 .NET 行为）。
-    pub fn github_token(&self) -> String {
-        match self.github.token_classic.as_deref() {
-            Some(t) if t.starts_with("ghp_") => t.to_string(),
-            _ => String::new(),
-        }
-    }
-
-    pub fn github_proxy(&self) -> String {
-        self.github.proxy.clone().unwrap_or_default()
     }
 
     pub fn max_connection_per_server(&self) -> i64 {
@@ -206,8 +186,6 @@ user_agent = "Custom/1.0"
         let cfg = load_from_file(&path).unwrap();
         assert_eq!(cfg.install_dir().unwrap(), "D:\\sjtf_pkgs");
         assert_eq!(cfg.pkgs_remote_url(), "https://example.com/pkgs.json");
-        assert_eq!(cfg.github_token(), "ghp_abc123");
-        assert_eq!(cfg.github_proxy(), "https://gh-proxy.com");
         assert_eq!(cfg.max_connection_per_server(), 4);
         assert_eq!(cfg.split(), 8);
         assert_eq!(cfg.min_split_size(), 2);
@@ -254,18 +232,6 @@ user_agent = "Custom/1.0"
         let missing = std::env::temp_dir().join("sjtf_cfg_missing_does_not_exist.toml");
         let _ = std::fs::remove_file(&missing);
         assert_eq!(load_user_agent(&missing), DEFAULT_USER_AGENT);
-    }
-
-    #[test]
-    fn github_token_ignores_non_ghp_prefix() {
-        let dir = tmp_dir("token");
-        let path = write_cfg(
-            &dir,
-            "[general]\ninstall_dir = \"/x\"\n\n[github]\ntoken_classic = \"github_pat_xxx\"\n",
-        );
-        let cfg = load_from_file(&path).unwrap();
-        assert_eq!(cfg.github_token(), "");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

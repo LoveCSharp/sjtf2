@@ -8,16 +8,6 @@ pub fn sub(root: &Path, name: &str) -> PathBuf {
     root.join(name)
 }
 
-/// fetch 脚本目录（不创建）。
-pub fn fetch_scripts_dir_from(root: &Path) -> PathBuf {
-    sub(root, "scripts/fetch")
-}
-
-/// 钩子脚本目录（不创建）。
-pub fn hooks_scripts_dir_from(root: &Path) -> PathBuf {
-    sub(root, "scripts/hooks")
-}
-
 /// sjtf 根目录 = 当前可执行文件所在目录。
 pub fn sjtf_root() -> PathBuf {
     let exe = std::env::current_exe().expect("cannot determine current executable path");
@@ -39,16 +29,6 @@ pub fn cache_dir() -> PathBuf {
     d
 }
 
-/// fetch 脚本目录。
-pub fn fetch_scripts_dir() -> PathBuf {
-    fetch_scripts_dir_from(&sjtf_root())
-}
-
-/// 钩子脚本目录。
-pub fn hooks_scripts_dir() -> PathBuf {
-    hooks_scripts_dir_from(&sjtf_root())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,13 +39,6 @@ mod tests {
         let root = Path::new("/opt/sjtf");
         assert_eq!(sub(root, "data"), Path::new("/opt/sjtf/data"));
         assert_eq!(sub(root, "cache"), Path::new("/opt/sjtf/cache"));
-    }
-
-    #[test]
-    fn script_dirs_are_under_root() {
-        let root = Path::new("/opt/sjtf");
-        assert_eq!(fetch_scripts_dir_from(root), root.join("scripts/fetch"));
-        assert_eq!(hooks_scripts_dir_from(root), root.join("scripts/hooks"));
     }
 
     #[test]

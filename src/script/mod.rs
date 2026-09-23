@@ -2,11 +2,6 @@
 //! 对应 .NET 版 ScriptEngine.cs + ScriptFetchSource.cs + InstallHelpers.cs 的
 //! Run*Script 系列（数据边界改为 map 直传，见 design.md D2）。
 
-// 本模块公开接口由 Group 7 的 fetch_source 与 Group 8 的 install 消费；
-// 在它们接线前 `cargo clippy` 会把暂未引用的 pub 项报为 dead_code，整体豁免，
-// 待 Group 8 完成后移除本属性。
-#![allow(dead_code)]
-
 pub mod host;
 pub mod json;
 
@@ -20,6 +15,7 @@ use std::path::Path;
 /// 不依赖 scripts/ 目录：rhai 升级时本测试最先失败，提示先核对方法名。
 /// 覆盖：字符串方法（D8 映射表）、try/catch/throw、map 属性访问、
 /// for-in、`in` 操作符、timestamp()、字符串数字拼接、replace 原地语义。
+#[cfg(test)]
 const RHAI_LANGUAGE_REGRESSION_SCRIPT: &str = r#"
 fn probe() {
     let out = #{};
